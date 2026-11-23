@@ -33,8 +33,6 @@ class GetContainerImage(rfm.RunOnlyRegressionTest):
         }
         self.exclusive_access = True
         self.time_limit = '15m'
-        account = os.environ["PAWSEY_PROJECT"]
-        self.job.options += [f'--account={account}-gpu']
         
     @run_after('setup')
     def get_image(self):
@@ -55,6 +53,11 @@ class GetContainerImage(rfm.RunOnlyRegressionTest):
             self.container_dir = self.stagedir
         
         self.image_path = os.path.join(self.container_dir, self.image_name + '.sif')
+
+    @run_before('run')
+    def set_job_acct(self):
+        account = os.environ["PAWSEY_PROJECT"]
+        self.job.options += [f'--account={account}-gpu']
 
     @sanity_function
     def assert_image_exists(self):
@@ -96,8 +99,9 @@ class RocmMpichBaseContainerTest(rfm.RunOnlyRegressionTest):
             'MPICH_OFI_VERBOSE': '1',
             'OMP_NUM_THREADS': '1',
         }
-    @run_after('init')
-    def set_test_resources(self):
+
+    @run_before('run')
+    def set_job_acct(self):
         account = os.environ["PAWSEY_PROJECT"]
         self.job.options += [f'--account={account}-gpu']
 
@@ -129,7 +133,6 @@ class RocmMpichBaseOSUTest(RocmMpichBaseContainerTest):
 
     @run_after('init')
     def set_test_resources(self):
-        super().set_test_resources()
         self.num_tasks_per_node = 1 + (self.num_nodes % 2)
         self.num_gpus_per_node = self.num_tasks_per_node
         self.extra_resources = {
@@ -228,7 +231,6 @@ class RocmMpichBaseGPUMPICommTest(RocmMpichBaseContainerTest):
 
     @run_after('init')
     def set_test_resources(self):
-        super().set_test_resources()
         self.num_tasks_per_node = 4
         self.num_gpus_per_node = self.num_tasks_per_node
         self.extra_resources = {
@@ -322,7 +324,6 @@ class RocmMpichBaseMPIIOTest(RocmMpichBaseContainerTest):
         self.executable_opts = f'exec $SINGULARITY_IMAGE {self.binary} {self.num_files} {self.file_size} $(pwd)'.split(' ')
     @run_after('init')
     def set_test_resources(self):
-        super().set_test_resources()
         self.num_tasks_per_node = 4
         self.num_gpus_per_node = self.num_tasks_per_node
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
