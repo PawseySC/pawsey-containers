@@ -45,8 +45,15 @@ class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
             'non-collective_write_avg': (1000, -0.2, None, 'MB/s'),
             'collective_read_avg': (500, -0.2, None, 'MB/s'),
             'non-collective_read_avg': (1000, -0.2, None, 'MB/s'),
-        }   
+        }
     }
+    
+    @run_after('init')
+    def set_test_resources(self):
+        self.num_tasks_per_node = 4
+        self.num_tasks = self.num_tasks_per_node * self.num_nodes
+        self.num_cpus_per_task = 1
+        self.time_limit = '10m'
 
     @run_after('setup')
     def get_image(self):
@@ -61,12 +68,6 @@ class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
             self.prerun_cmds += [f'singularity pull --disable-cache {self.image_name + ".sif"} {quay_path}']
             self.container_dir = self.stagedir
         self.image_path = os.path.join(self.container_dir, self.image_name + '.sif')
-    @run_after('setup')
-    def set_test_resources(self):
-        self.num_tasks_per_node = 4
-        self.num_tasks = self.num_tasks_per_node * self.num_nodes
-        self.num_cpus_per_task = 1
-        self.time_limit = '10m'
     @run_after('setup')
     def setup_env(self):
         self.env_vars = {

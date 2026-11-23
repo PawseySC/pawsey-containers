@@ -21,7 +21,7 @@ class GetContainerImage(rfm.RunOnlyRegressionTest):
     # Used to help resolve path when testing local image
     script_dir = Path(__file__).resolve().parent
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         # container pulls can require a lot of memory, depending on container
         # so even though it is just one task, reserve the whole node to be safe
@@ -96,7 +96,7 @@ class RocmMpichBaseContainerTest(rfm.RunOnlyRegressionTest):
             'MPICH_OFI_VERBOSE': '1',
             'OMP_NUM_THREADS': '1',
         }
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         account = os.environ["PAWSEY_PROJECT"]
         self.job.options += [f'--account={account}-gpu']
@@ -127,7 +127,7 @@ class RocmMpichBaseOSUTest(RocmMpichBaseContainerTest):
         }
     }
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         super().set_test_resources()
         self.num_tasks_per_node = 1 + (self.num_nodes % 2)
@@ -226,7 +226,7 @@ class RocmMpichBaseGPUMPICommTest(RocmMpichBaseContainerTest):
     #       Performance should always fall in these bounds unless there is a sharp decline (30% or more)
     reference = {'*': {'AsyncSendRecv': (1e9, None, 0.2, 'us')}}
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         super().set_test_resources()
         self.num_tasks_per_node = 4
@@ -320,7 +320,7 @@ class RocmMpichBaseMPIIOTest(RocmMpichBaseContainerTest):
         self.binary = './mpi_io.exe'
         self.executable = 'singularity'
         self.executable_opts = f'exec $SINGULARITY_IMAGE {self.binary} {self.num_files} {self.file_size} $(pwd)'.split(' ')
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         super().set_test_resources()
         self.num_tasks_per_node = 4

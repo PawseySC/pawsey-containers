@@ -21,7 +21,7 @@ class GetContainerImage(rfm.RunOnlyRegressionTest):
     # Used to help resolve path when testing local image
     script_dir = Path(__file__).resolve().parent
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         # container pulls can require a lot of memory, depending on container
         # so even though it is just one task, reserve the whole node to be safe
@@ -115,7 +115,7 @@ class MpichBaseOSUTest(MpichBaseContainerTest):
         }
     }
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         self.num_tasks_per_node = 1 + (self.num_nodes % 2)
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
@@ -216,7 +216,7 @@ class MpichBaseMPICommTest(MpichBaseContainerTest):
         }
     }
 
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         self.num_tasks_per_node = 8
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
@@ -294,6 +294,13 @@ class MpichBaseMPIIOTest(MpichBaseContainerTest):
         }      
     }
 
+    @run_after('init')
+    def set_test_resources(self):
+        self.num_tasks_per_node = 4
+        self.num_tasks = self.num_tasks_per_node * self.num_nodes
+        self.num_cpus_per_task = 1
+        self.time_limit = '10m'
+
     @run_after('setup')
     def set_source_dir(self):
         script_dir = self.container_image.script_dir
@@ -304,12 +311,6 @@ class MpichBaseMPIIOTest(MpichBaseContainerTest):
         self.binary = './mpi_io.exe'
         self.executable = 'singularity'
         self.executable_opts = f'exec $SINGULARITY_IMAGE {self.binary} {self.num_files} {self.file_size} $(pwd)'.split(' ')
-    @run_after('setup')
-    def set_test_resources(self):
-        self.num_tasks_per_node = 4
-        self.num_tasks = self.num_tasks_per_node * self.num_nodes
-        self.num_cpus_per_task = 1
-        self.time_limit = '10m'
 
     @run_before('run')
     def compilation_stage(self):
@@ -382,16 +383,17 @@ class MpichBaseMPI4pyTest(MpichBaseContainerTest):
     executable = 'singularity'
     executable_opts = f'exec $SINGULARITY_IMAGE python3 {python_script}'.split(' ')
 
-    @run_after('setup')
-    def set_source_dir(self):
-        script_dir = self.container_image.script_dir
-        self.sourcesdir = str((script_dir / 'fixtures').resolve())
-    @run_after('setup')
+    @run_after('init')
     def set_test_resources(self):
         self.num_tasks_per_node = 4
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
         self.num_cpus_per_task = 1
         self.time_limit = '15m'
+
+    @run_after('setup')
+    def set_source_dir(self):
+        script_dir = self.container_image.script_dir
+        self.sourcesdir = str((script_dir / 'fixtures').resolve())
 
     @run_before('run')
     def linkage_stage(self):
