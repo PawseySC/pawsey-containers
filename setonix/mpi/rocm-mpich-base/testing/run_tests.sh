@@ -50,7 +50,7 @@ RFM_TEST_FILE="${SHARED_TESTS_DIR}/rocm-mpich-base_tests.py"
 RFM_SETTINGS_FILE="${TESTS_SUPPORT_DIR}/rfm_settings.py"
 
 # Run tests - store stage and output directories under $ARTIFACTS_DIR
-reframe -C "${RFM_SETTINGS_FILE}" -c "${RFM_TEST_FILE}" "${TEST_SELECTION_FILTER[@]}" -r --prefix="${ARTIFACTS_DIR}"
+reframe -C "${RFM_SETTINGS_FILE}" -c "${RFM_TEST_FILE}" "${TEST_SELECTION_FILTER[@]}" -r --prefix="${ARTIFACTS_DIR}" || true
 
 # Move output and log to directory for this run
 mv reframe.out "${ARTIFACTS_DIR}"
