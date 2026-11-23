@@ -12,17 +12,6 @@
 from reframe.core.backends import register_launcher
 from reframe.core.launchers import JobLauncher
 
-# Custom launcher that is more explicit with options passed to srun
-@register_launcher('srun_explicit')
-class SrunExplicitLauncher(JobLauncher):
-    def command(self, job):
-        return [
-            'srun',
-            '-N', str(job.num_tasks // job.num_tasks_per_node),
-            '-n', str(job.num_tasks),
-            f'--ntasks-per-node={job.num_tasks_per_node}',
-        ]
-
 
 site_configuration = {
     'systems': [
@@ -52,7 +41,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=work'],
                     'max_jobs': 1024,
@@ -68,7 +57,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=askaprt'],
                     'max_jobs': 8192,
@@ -84,7 +73,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=copy'],
                     'max_jobs': 500,
@@ -100,7 +89,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=debug'],
                     'max_jobs': 4,
@@ -113,7 +102,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=highmem'],
                     'max_jobs': 96,
@@ -129,7 +118,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [], # Might need to add add rocm
                     'access': ['--partition=gpu'],
                     'max_jobs': 1024,
@@ -151,7 +140,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=gpu-dev'],
                     'max_jobs': 4,
@@ -173,7 +162,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=gpu-highmem'],
                     'max_jobs': 96,
@@ -216,7 +205,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=work'],
                     'max_jobs': 32,
@@ -232,7 +221,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [],
                     'access': ['--partition=highmem'],
                     'max_jobs': 1,
@@ -248,7 +237,7 @@ site_configuration = {
                     'sched_options': {
                         'use_nodes_option': True,
                     },
-                    'launcher': 'srun_explicit',
+                    'launcher': 'srunalloc',
                     'modules': [], # Might need to add add rocm
                     'access': ['--partition=gpu'],
                     'max_jobs': 8,
