@@ -11,8 +11,15 @@
 ARG OF_FORK="openfoam"
 # USER_BUILD_ARG
 ARG OF_VERSION="v2606"
+# Use the moving upstream develop branch instead of the fixed release source archive.
+# The OF_VERSION setting still names the installation tree and selects the ThirdParty baseline.
+# Using development branch to fix bug: https://gitlab.com/openfoam/core/openfoam/-/work_items/3643
+# related to failed collated writes for cases with large meshes
+# USER_BUILD_ARG
+ARG OF_USE_DEVELOPMENT_BRANCH="true"
 # GCC version fixed for this recipe and used for package installation, compiler selection, validation and image naming
 # GCC 13 is the default compiler for Ubuntu 24.04 and is used explicitly to make the selected compiler family reproducible.
+# USER_BUILD_ARG
 ARG GCC_VERSION="13"
 
 # 0.2 OpenFOAM compilation settings supported as user build-argument overrides
@@ -60,7 +67,7 @@ FROM $BASE_IMAGE_FULL AS basic_stage
  &&  apt-get -y --no-install-recommends install \
             vim time \
             cron gosu \
-            bc curl wget \
+            bc curl wget git \
 # cleaning at the end:
  && apt-get clean all \
  && rm -r /var/lib/apt/lists/*
@@ -178,14 +185,32 @@ FROM install_dependencies AS download
 # C.1 Download
 # Recall global definitions made at the top
 ARG OF_VERSION
+ARG OF_USE_DEVELOPMENT_BRANCH
 ARG OF_INSTALL_DIR
-#Change to the installation dir, download OpenFOAM and untar
+# Change to the installation directory. Keep the directory layout identical
+# for release and development builds so downstream build stages remain shared.
 WORKDIR $OF_INSTALL_DIR
-RUN wget --no-hsts -O OpenFOAM-${OF_VERSION}.tgz \
-    "https://dl.openfoam.com/source/${OF_VERSION}/OpenFOAM-${OF_VERSION}.tgz" \
- && tar -xvzf OpenFOAM-${OF_VERSION}.tgz \
- && rm -f OpenFOAM-${OF_VERSION}.tgz
 
+# Validate the requested source mode and select the upstream Git reference.
+# Release builds use the fixed OpenFOAM-v2606 tag; development builds use the
+# moving develop branch. Both modes preserve the versioned installation path.
+# Retrieve only the selected reference and record its exact source revision.
+RUN if [ "${OF_USE_DEVELOPMENT_BRANCH}" = "true" ]; then \
+      sourceReference="develop"; \
+    elif [ "${OF_USE_DEVELOPMENT_BRANCH}" = "false" ]; then \
+      sourceReference="OpenFOAM-${OF_VERSION}"; \
+    else \
+      echo "ERROR: OF_USE_DEVELOPMENT_BRANCH must be true or false." >&2; \
+      exit 1; \
+    fi \
+ && git clone --branch "${sourceReference}" --single-branch --depth 1 \
+      https://gitlab.com/openfoam/core/openfoam.git "OpenFOAM-${OF_VERSION}" \
+ && git -C "OpenFOAM-${OF_VERSION}" rev-parse HEAD \
+      > "OpenFOAM-${OF_VERSION}/source-commit.txt"
+
+# Keep the versioned ThirdParty source baseline in both modes. A moving
+# development checkout may eventually require a newer ThirdParty baseline;
+# such compatibility must be checked when updating OF_VERSION.
 RUN wget --no-hsts -O ThirdParty-${OF_VERSION}.tar.gz \
     "https://dl.openfoam.com/source/${OF_VERSION}/ThirdParty-${OF_VERSION}.tar.gz" \
  && tar -xvzf ThirdParty-${OF_VERSION}.tar.gz \
@@ -277,6 +302,7 @@ RUN head -${OF_PREFS_HEADER_LINES} $OF_PREFS_TEMPLATE > $OF_PREFS_FILE \
 # D.2 Update of the bashrc file settings
 # Recall global definitions made at the top
 ARG OF_INSTALL_DIR
+ARG OF_VERSION
 ARG OF_USER_DIR
 ARG OF_BASHRC_FILE
 
@@ -1130,6 +1156,7 @@ COPY $RECIPE_FILE \
 # RUN instruction immediately below.
 ARG OF_FORK
 ARG OF_VERSION
+ARG OF_USE_DEVELOPMENT_BRANCH
 ARG GCC_VERSION
 ARG WM_LABEL_SIZE
 ARG WM_PRECISION_OPTION

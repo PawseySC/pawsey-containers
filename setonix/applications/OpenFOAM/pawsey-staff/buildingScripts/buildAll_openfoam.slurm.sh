@@ -168,14 +168,14 @@ General:
       Show this help message and exit.
 
 Examples:
-  sbatch $(basename "$0") \
+  sbatch --partition=podman --nodelist=setonix-podman02 $(basename "$0") \
       --only-directories openfoam/v2412,openfoam-org/12 \
       --building-singularity-module singularity/4.3.5-mpi \
       --testing-singularity-module singularity/4.3.5-other \
       --testing-partition work \
       --testing-reservation PAWSEY_CPE26.03_CPU_TESTING
 
-  sbatch $(basename "$0") \
+  sbatch --partition=work --reservation=PAWSEY_CPE26.03_CPU_TESTING $(basename "$0") \
       --tests-only \
       --only-directories openfoam-org/12 \
       --testing-singularity-module singularity/4.3.5-other
