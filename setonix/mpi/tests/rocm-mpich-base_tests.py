@@ -8,45 +8,53 @@ from reframe.core.backends import getlauncher
 class GetContainerImage(rfm.RunOnlyRegressionTest):
     """
     Fixture for obtaining and defining full absolute
-    path to container image used for testing. The mode
-    parameter determines what type of testing being done
-        image-testing:      Testing an image still in development
-                            that is only local and not yet pushed to quay
-        framework_testing:  Testing the framework with an established
-                            reliable image already pushed to quay
+    path to container image used for testing.
+    The mode variable determines what type of testing being done
+        local_image:    Testing an image stored locally on the system
+        quay_image:     Testing an image that is stored in quay
+    The image_name variable specifies the image being tested
+        If this is a local image, it should be the full name of the .sif file WITHOUT the .sif extension,
+        and it should be stored under setonix/mpi/artifacts/singularityImages
+        If this is an image stored in quay, it should be the full name + tag of the
+        image in the quay.io format, i.e. image_name:tag
     """
-    mode = parameter(['image_testing', 'framework_testing'])
-    image_name = parameter(['rocm-mpich-base_rocm7.0.1-mpich4.2.2-lustrerelease-ubuntu24.04'])
+    mode = variable(str, value = 'quay_image')
+    image_name = variable(str, value = 'rocm-mpich-base:rocm7.0.1-mpich4.2.2-lustrerelease-ubuntu24.04')
+    num_nodes = variable(int, value = 1)
 
     # Used to help resolve path when testing local image
     script_dir = Path(__file__).resolve().parent
 
-    @run_after('init')
+    @run_after('setup')
     def set_test_resources(self):
         # container pulls can require a lot of memory, depending on container
         # so even though it is just one task, reserve the whole node to be safe
-        self.num_tasks = 8
         self.num_tasks_per_node = 8
+        self.num_tasks = self.num_tasks_per_node * self.num_nodes
         self.num_gpus_per_node = self.num_tasks_per_node
         self.extra_resources = {
             'gpu': {'num_gpus_per_node': str(self.num_gpus_per_node)}
         }
         self.exclusive_access = True
         self.time_limit = '15m'
-        
-    @run_after('setup')
-    def get_image(self):
-        # Don't run the container pull via srun
-        self.job.launcher = getlauncher('local')()
 
+        account = os.environ["PAWSEY_PROJECT"]
+        self.job.options += [f'--account={account}-gpu']
+
+    # Don't run the container pull via srun
+    @run_before('run')
+    def set_job_launcher(self):
+        self.job.launcher = getlauncher('local')()
+    @run_before('run')
+    def get_image(self):
         # Point test to locally stored container image
-        if self.mode == 'image_testing':
+        if self.mode == 'local_image':
             self.container_dir = str((self.script_dir / '../artifacts/singularityImages'))
             # Nothing required to execute, but reframe requires executable to be set
             self.executable = ''
         # Pull container from quay.io into this test's stage directory
-        elif self.mode == 'framework_testing':
-            quay_path = f"docker://quay.io/pawsey/{self.image_name.replace('_', ':')}"
+        elif self.mode == 'quay_image':
+            quay_path = f"docker://quay.io/pawsey/{self.image_name}"
             self.modules = ['singularity/4.3.5-mpi-gpu']
             self.executable = 'singularity'
             self.executable_opts += f'pull --disable-cache {self.image_name + ".sif"} {quay_path}'.split()
@@ -54,16 +62,8 @@ class GetContainerImage(rfm.RunOnlyRegressionTest):
         
         self.image_path = os.path.join(self.container_dir, self.image_name + '.sif')
 
-    @run_before('run')
-    def set_job_acct(self):
-        account = os.environ["PAWSEY_PROJECT"]
-        self.job.options += [f'--account={account}-gpu']
-
     @sanity_function
     def assert_image_exists(self):
-        print('container_dir = ', self.container_dir)
-        print('image_path = ', self.image_path)
-        print('image_name = ', self.image_name)
         return sn.assert_true(os.path.exists(self.image_path))
 
 # Base test with logic common to all rocm-mpich-base tests
@@ -87,9 +87,13 @@ class RocmMpichBaseContainerTest(rfm.RunOnlyRegressionTest):
     # Modules to load
     modules = ['singularity/4.3.5-mpi-gpu']
 
-    # The fixture
+    # The fixture for obtaining the container image
     container_image = fixture(GetContainerImage, scope = 'session')
 
+    @run_after('setup')
+    def set_test_resources(self):
+        account = os.environ["PAWSEY_PROJECT"]
+        self.job.options = [f'--account={account}-gpu']
     @run_after('setup')
     def setup_env(self):
         self.env_vars = {
@@ -99,11 +103,6 @@ class RocmMpichBaseContainerTest(rfm.RunOnlyRegressionTest):
             'MPICH_OFI_VERBOSE': '1',
             'OMP_NUM_THREADS': '1',
         }
-
-    @run_before('run')
-    def set_job_acct(self):
-        account = os.environ["PAWSEY_PROJECT"]
-        self.job.options += [f'--account={account}-gpu']
 
 
 # Test for OSU benchmarks using GPU-GPU communication
@@ -131,8 +130,9 @@ class RocmMpichBaseOSUTest(RocmMpichBaseContainerTest):
         }
     }
 
-    @run_after('init')
+    @run_after('setup')
     def set_test_resources(self):
+        super().set_test_resources()
         self.num_tasks_per_node = 1 + (self.num_nodes % 2)
         self.num_gpus_per_node = self.num_tasks_per_node
         self.extra_resources = {
@@ -229,15 +229,16 @@ class RocmMpichBaseGPUMPICommTest(RocmMpichBaseContainerTest):
     #       Performance should always fall in these bounds unless there is a sharp decline (30% or more)
     reference = {'*': {'AsyncSendRecv': (1e9, None, 0.2, 'us')}}
 
-    @run_after('init')
+    @run_after('setup')
     def set_test_resources(self):
+        super().set_test_resources()
         self.num_tasks_per_node = 4
+        self.num_tasks = self.num_tasks_per_node * self.num_nodes
         self.num_gpus_per_node = self.num_tasks_per_node
         self.extra_resources = {
             'gpu': {'num_gpus_per_node': str(self.num_gpus_per_node)}
         }
         self.gpus_per_task = self.num_gpus_per_node // self.num_tasks_per_node
-        self.num_tasks = self.num_tasks_per_node * self.num_nodes
         self.time_limit = '15m'
 
     @run_before('run')
@@ -293,12 +294,17 @@ class RocmMpichBaseMPIIOTest(RocmMpichBaseContainerTest):
     Note that this tests MPI I/O using CPU buffers, not device buffers.
     It is a check of MPI I/O functionality in the rocm-mpich-base container, not a check of GPU-MPI I/O
     """
-    # Test parameters
-    num_files = parameter([10])
-    file_size = parameter([1e8]) # in bytes
-
     # Metadata
     descr = 'rocm-mpich-base container MPI I/O test'
+
+    # MPI I/O code options
+    num_files = variable(int, value = 10)
+    file_size = variable(float, value = 1e8) # in bytes, 100MB
+
+    sourcepath = 'mpi_io.cpp'
+    binary = './mpi_io.exe'
+    executable = 'singularity'
+    executable_opts = f'exec $SINGULARITY_IMAGE {binary} {num_files} {file_size} $(pwd)'.split(' ')
 
     # Performance reference
     # NOTE: These are conservative numbers since primary purpose of test is functionality
@@ -313,17 +319,8 @@ class RocmMpichBaseMPIIOTest(RocmMpichBaseContainerTest):
     }
 
     @run_after('setup')
-    def set_source_dir(self):
-        script_dir = self.container_image.script_dir
-        self.sourcesdir = str((script_dir / 'fixtures').resolve())
-    @run_after('setup')
-    def setup_execution(self):
-        self.sourcepath = 'mpi_io.cpp'
-        self.binary = './mpi_io.exe'
-        self.executable = 'singularity'
-        self.executable_opts = f'exec $SINGULARITY_IMAGE {self.binary} {self.num_files} {self.file_size} $(pwd)'.split(' ')
-    @run_after('init')
     def set_test_resources(self):
+        super().set_test_resources()
         self.num_tasks_per_node = 4
         self.num_gpus_per_node = self.num_tasks_per_node
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
@@ -331,7 +328,10 @@ class RocmMpichBaseMPIIOTest(RocmMpichBaseContainerTest):
             'gpu': {'num_gpus_per_node': str(self.num_gpus_per_node)}
         }
         self.time_limit = '10m'
-
+    @run_after('setup')
+    def set_source_dir(self):
+        script_dir = self.container_image.script_dir
+        self.sourcesdir = str((script_dir / 'fixtures').resolve())
 
     @run_before('run')
     def compilation_stage(self):

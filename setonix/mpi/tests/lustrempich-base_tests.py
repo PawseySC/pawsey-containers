@@ -6,12 +6,18 @@ from pathlib import Path
 # Test of MPI I/O
 @rfm.simple_test
 class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
-    # Test parameters
-    mode = parameter(['image_testing', 'framework_testing'])
-    image_name = parameter(['mpich-lustre-base_mpich4.2.2-lustrerelease-ubuntu24.04'])
+    """
+    The mode variable determines what type of testing being done
+        local_image:    Testing an image stored locally on the system
+        quay_image:     Testing an image that is stored in quay
+    The image_name variable specifies the image being tested
+        If this is a local image, it should be the full name of the .sif file WITHOUT the .sif extension,
+        and it should be stored under setonix/mpi/artifacts/singularityImages
+        If this is an image stored in quay, it should be the full name + tag of the
+        image in the quay.io format, i.e. image_name:tag
+    """
+    # Test parameter
     num_nodes = parameter([1, 2])
-    num_files = parameter([10])
-    file_size = parameter([1e8]) # 100MB file size
 
     # Metadata
     descr = 'lustre-mpich-base container MPI I/O test'
@@ -24,11 +30,23 @@ class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
     # Modules to load
     modules = ['singularity/4.3.5-mpi']
 
+    # Specify the mode of operation and singularity image to test
+    mode = variable(str, value = 'quay_image')
+    image_name = variable(str, value = 'mpich-lustre-base:mpich4.2.2-lustrerelease-ubuntu24.04')
+
     # Point tests to source file
     script_dir = Path(__file__).resolve().parent
     sourcesdir = str((script_dir / 'fixtures').resolve())
     # Point tests to container image to run
     container_dir = str((script_dir / '../artifacts/singularityImages'))
+
+    # Compilation and execution
+    num_files = variable(int, value = 10)
+    file_size = variable(float, value = 1e8) # in bytes, 100MB
+    sourcepath = 'mpi_io.cpp'
+    binary = './mpi_io.exe'
+    executable = 'singularity'
+    executable_opts = f'exec $SINGULARITY_IMAGE {binary} {num_files} {file_size} $(pwd)'.split(' ')
 
     # Performance reference
     # NOTE: These are conservative numbers since primary purpose of test is functionality
@@ -48,23 +66,21 @@ class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
         }
     }
     
-    @run_after('init')
+    @run_after('setup')
     def set_test_resources(self):
         self.num_tasks_per_node = 4
         self.num_tasks = self.num_tasks_per_node * self.num_nodes
         self.num_cpus_per_task = 1
         self.time_limit = '10m'
-
     @run_after('setup')
     def get_image(self):
         # Point test to locally stored container image
-        if self.mode == 'image-testing':
+        if self.mode == 'local_image':
             self.script_dir = Path(__file__).resolve().parent
             self.container_dir = str((self.script_dir / '../artifacts/singularityImages'))
         # Pull container from quay.io into this test's stage directory
-        elif self.mode == 'framework-testing':
-            quay_path = f"docker://quay.io/pawsey/{self.image_name.replace('_', ':')}"
-            self.modules = ['singularity/4.3.5-mpi']
+        elif self.mode == 'quay_image':
+            quay_path = f"docker://quay.io/pawsey/{self.image_name}"
             self.prerun_cmds += [f'singularity pull --disable-cache {self.image_name + ".sif"} {quay_path}']
             self.container_dir = self.stagedir
         self.image_path = os.path.join(self.container_dir, self.image_name + '.sif')
@@ -77,12 +93,6 @@ class LustreMpichBaseMPIIOTest(rfm.RunOnlyRegressionTest):
             'MPICH_OFI_VERBOSE': '1',
             'OMP_NUM_THREADS': '1',
         }
-    @run_after('setup')
-    def setup_execution(self):
-        self.sourcepath = 'mpi_io.cpp'
-        self.binary = './mpi_io.exe'
-        self.executable = 'singularity'
-        self.executable_opts = f'exec $SINGULARITY_IMAGE {self.binary} {self.num_files} {self.file_size} $(pwd)'.split(' ')
 
     @run_before('run')
     def compilation_stage(self):
