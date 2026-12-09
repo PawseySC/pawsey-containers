@@ -11,9 +11,14 @@
 #
 # Matrix dimensions
 # -----------------
-# Each selected recipe is tested with every selected runtime and test type:
+# Each selected testMatrix row is tested with every selected runtime and test:
 #
-#   recipes x runtimes x tests
+#   test entries x runtimes x tests
+#
+# A row contains a recipe directory and, optionally, an exact SIF path after |.
+# Repeating a recipe permits separate release and development tests. Image rows
+# without a path retain the legacy single-SIF latest lookup; explicit paths are
+# recommended when more than one image variant is being tested.
 #
 # Runtimes:
 #   image       use the single SIF below artifacts/singularity/latest;
@@ -56,15 +61,18 @@ set -u
 thisScript=$(basename "$0")
 scriptDir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# Maintained default recipe order. --only-directories replaces this array for one
-# invocation without changing the file.
-recipeDirectories=(
+# One row per test configuration. Append |/absolute/path/image.sif to test a
+# specific image; duplicate a recipe row to test several variants independently.
+# --only-directories filters rows by recipe directory without deduplicating them.
+testMatrix=(
    openfoam/v2012
    openfoam/v2206
    openfoam/v2212
    openfoam/v2406
    openfoam/v2412
    openfoam/v2606
+   # "openfoam/v2606|/path/to/openfoam--v2606-release.sif"
+   # "openfoam/v2606|/path/to/openfoam--v2606DEV.sif"
    openfoam-org/10
    openfoam-org/12
    openfoam-org/14
@@ -79,6 +87,7 @@ selectedTests=(compile tutorial)
 # Default values for user-supplied options.
 rootDirectoryInput=""
 onlyDirectoriesInput=""
+commandLineEntries=()
 runtimesInput=""
 testsInput=""
 singularityModule="singularity/4.3.5-mpi"
@@ -97,8 +106,12 @@ Usage:
   $thisScript [options]
 
 Selection options:
-  --only-directories <list>      Comma-separated recipe directories. The supplied
-                                 order is preserved.
+  --only-directories <list>      Filter configured testMatrix rows by directory.
+                                 All matching rows retain their matrix order.
+  --test-entry 'RECIPE|SIF'      Add one test configuration; repeat to replace the
+                                 configured matrix. Omit |SIF for latest lookup.
+                                 An explicit SIF is used only in image mode.
+                                 Do not combine with --only-directories.
   --runtimes <list>              Comma-separated subset of:
                                  image,shpc,bare-metal
                                  Default: image
@@ -120,8 +133,10 @@ Path and Slurm options:
                                  are reported as SUBMITTED rather than PASS.
   --help, -h                     Show this help message and exit
 
-Examples:
-  $thisScript
+  Examples:
+    $thisScript --test-entry 'openfoam/v2606|/scratch/images/release.sif' \
+       --test-entry 'openfoam/v2606|/scratch/images/development.sif'
+    $thisScript
 
   $thisScript \
      --only-directories openfoam/v2406,openfoam-org/10 \
@@ -138,6 +153,11 @@ USAGE
 # Parse all supported options and reject incomplete or unknown arguments early.
 while [[ $# -gt 0 ]]; do
    case "$1" in
+      --test-entry)
+         [[ $# -ge 2 && -n $2 && $2 != -* ]] || { echo "ERROR: --test-entry requires RECIPE[|SIF]" >&2; exit 1; }
+         commandLineEntries+=("$2")
+         shift 2
+         ;;
       --only-directories)
          [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --only-directories requires <list>" >&2; usage >&2; exit 1; }
          onlyDirectoriesInput="$2"
@@ -212,9 +232,65 @@ parseCommaList() {
 # =============================================================================
 # Apply only the lists explicitly supplied by the caller; omitted dimensions keep
 # their documented defaults.
-if [[ -n "$onlyDirectoriesInput" ]]; then
-   parseCommaList "$onlyDirectoriesInput" recipeDirectories
+# Select rows once. CLI entries replace the configured matrix; directory filters
+# keep all matching configured rows without collapsing repeated recipe variants.
+selectedEntries=("${testMatrix[@]}")
+selectionSource='configured testMatrix'
+if (( ${#commandLineEntries[@]} > 0 )); then
+   if [[ -n $onlyDirectoriesInput ]]; then
+      echo 'ERROR: --test-entry cannot be combined with --only-directories.' >&2
+      exit 1
+   fi
+   selectedEntries=("${commandLineEntries[@]}")
+   selectionSource='--test-entry'
+elif [[ -n $onlyDirectoriesInput ]]; then
+   requestedDirectories=()
+   parseCommaList "$onlyDirectoriesInput" requestedDirectories
+   declare -A requestedSet=() matchedSet=()
+   for directory in "${requestedDirectories[@]}"; do
+      if [[ ! $directory =~ ^(openfoam|openfoam-org)/[A-Za-z0-9][A-Za-z0-9._-]*$ || -v requestedSet[$directory] ]]; then
+         printf 'ERROR: Invalid or duplicate directory filter: %s\n' "$directory" >&2
+         exit 1
+      fi
+      requestedSet[$directory]=1
+   done
+   selectedEntries=()
+   for row in "${testMatrix[@]}"; do
+      directory=${row%%|*}
+      if [[ -v requestedSet[$directory] ]]; then
+         selectedEntries+=("$row")
+         matchedSet[$directory]=1
+      fi
+   done
+   for directory in "${requestedDirectories[@]}"; do
+      if [[ ! -v matchedSet[$directory] ]]; then
+         printf 'ERROR: No testMatrix row matches %s. Use --test-entry to add it.\n' "$directory" >&2
+         exit 1
+      fi
+   done
+   selectionSource='--only-directories filter'
 fi
+if (( ${#selectedEntries[@]} == 0 )); then
+   echo 'ERROR: No test entries selected.' >&2
+   exit 1
+fi
+
+# Validate every row before submitting anything. A pipe separates only the
+# recipe and the optional image path; no shell evaluation or name reconstruction.
+for row in "${selectedEntries[@]}"; do
+   recipe=${row%%|*}
+   if [[ ! $recipe =~ ^(openfoam|openfoam-org)/[A-Za-z0-9][A-Za-z0-9._-]*$ || $row == *'||'* || $row == *'|' || $row == *$'\n'* || $row == *$'\r'* ]]; then
+      printf 'ERROR: Invalid test entry: %s\n' "$row" >&2
+      exit 1
+   fi
+   if [[ $row == *'|'* ]]; then
+      imagePath=${row#*|}
+      if [[ $imagePath == *'|'* || $imagePath != /* || $imagePath != *.sif ]]; then
+         printf 'ERROR: Explicit test SIF must be an absolute .sif path: %s\n' "$imagePath" >&2
+         exit 1
+      fi
+   fi
+done
 if [[ -n "$runtimesInput" ]]; then
    parseCommaList "$runtimesInput" selectedRuntimes
 fi
@@ -322,6 +398,7 @@ runMatrixEntry() {
    local recipePath=$2
    local runtime=$3
    local testName=$4
+   local selectedImage=$5
    local launcher
    local -a runtimeArgs=()
    local image=""
@@ -334,9 +411,20 @@ runMatrixEntry() {
 
    case "$runtime" in
       image)
-         image=$(resolveImage "$recipePath")
-         status=$?
-         if [[ $status -ne 0 ]]; then
+         if [[ -n $selectedImage ]]; then
+            if [[ ! -f $selectedImage ]]; then
+               recordResult "$recipe" "$runtime" "$testName" FAIL "explicit SIF not found: $selectedImage"
+               return
+            fi
+            image=$(realpath -- "$selectedImage") || {
+               recordResult "$recipe" "$runtime" "$testName" FAIL "cannot resolve explicit SIF: $selectedImage"
+               return
+            }
+         else
+            image=$(resolveImage "$recipePath")
+            status=$?
+         fi
+         if [[ -z $selectedImage && $status -ne 0 ]]; then
             if [[ $status -eq 1 ]]; then
                recordResult "$recipe" "$runtime" "$testName" FAIL "missing artifacts/singularity/latest"
             else
@@ -393,7 +481,9 @@ echo "============================================================"
 echo "Project root       : $rootDirectory"
 echo "Compile launcher   : $compileLauncher"
 echo "Tutorial launcher  : $tutorialLauncher"
-echo "Recipes            : ${recipeDirectories[*]}"
+echo "Selection source   : $selectionSource"
+printf 'Test entries       :\n'
+printf '  %s\n' "${selectedEntries[@]}"
 echo "Runtimes           : ${selectedRuntimes[*]}"
 echo "Tests              : ${selectedTests[*]}"
 if [[ " ${selectedRuntimes[*]} " == *" image "* ]]; then
@@ -413,14 +503,19 @@ echo "Mode               : $([[ "$submitOnly" == true ]] && echo 'submit only' |
 # =============================================================================
 # Matrix traversal
 # =============================================================================
-# Traverse recipes, then runtimes, then tests. A missing recipe records all of its
+# Traverse test entries, then runtimes, then tests. A missing recipe records all of its
 # requested entries as failures without preventing later recipes from running.
-for recipe in "${recipeDirectories[@]}"; do
+for entryIndex in "${!selectedEntries[@]}"; do
+   row=${selectedEntries[$entryIndex]}
+   recipe=${row%%|*}
+   selectedImage=""
+   if [[ $row == *'|'* ]]; then selectedImage=${row#*|}; fi
+   entryLabel="entry $((entryIndex + 1)): $row"
    recipePath="${rootDirectory}/${recipe}"
    if [[ ! -d "$recipePath" ]]; then
       for runtime in "${selectedRuntimes[@]}"; do
          for testName in "${selectedTests[@]}"; do
-            recordResult "$recipe" "$runtime" "$testName" FAIL "recipe directory not found"
+            recordResult "$entryLabel" "$runtime" "$testName" FAIL "recipe directory not found"
          done
       done
       continue
@@ -429,7 +524,7 @@ for recipe in "${recipeDirectories[@]}"; do
    recipePath=$(realpath "$recipePath")
    for runtime in "${selectedRuntimes[@]}"; do
       for testName in "${selectedTests[@]}"; do
-         runMatrixEntry "$recipe" "$recipePath" "$runtime" "$testName"
+         runMatrixEntry "$entryLabel" "$recipePath" "$runtime" "$testName" "$selectedImage"
       done
    done
 done

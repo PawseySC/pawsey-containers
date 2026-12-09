@@ -8,12 +8,14 @@
 #
 # In local mode, --engine selects Docker or Podman. A local image name:tag may
 # be supplied as the final positional argument. If it is omitted, --recipe-dir
-# is required and the script derives the local image name from ARG instructions
-# in that version directory's Dockerfile. Repeated --build-arg NAME=VALUE options
-# can select supported source-image variants. Only Dockerfile ARG instructions
-# marked with USER_BUILD_ARG are accepted as user overrides. Overrides that form
-# the image tag are used to identify the local source image. Other accepted
-# overrides are recorded but are not applied during the Singularity conversion.
+# is required and the script resolves the source tag from the selected recipe's
+# OCI version label and global ARG values. Repeated --build-arg NAME=VALUE
+# options override only arguments marked USER_BUILD_ARG in that recipe.
+# These options select an existing image; they are not passed to Singularity.
+# The argument summary describes source-tag inputs, not verified build settings.
+# Without a version label, use a unique live full-build record for this recipe.
+# An explicit local name:tag or --image-ref-file PATH takes precedence.
+# Use --image-ref-file PATH to select a result when automatic lookup is ambiguous.
 #
 # In registry mode, --fromRegistryImage supplies the complete remote image
 # reference. The docker:// prefix is optional and is added automatically when
@@ -38,7 +40,7 @@
 #   openfoamSingularityBuild.sh --recipe-dir openfoam/v2606 --engine podman
 #
 #   openfoamSingularityBuild.sh --recipe-dir openfoam/v2606 --engine podman \
-#      --build-arg WM_LABEL_SIZE=64
+#      --build-arg OF_DEVELOPMENT_BRANCH_TAG=DEV
 #
 #   openfoamSingularityBuild.sh --recipe-dir openfoam/v2606 --engine docker \
 #      openfoam:v2606-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04
@@ -465,8 +467,10 @@ Recipe and output options:
                                 configuration and Docker recipe.
   --output-dir, -o <directory>  Explicit SIF destination. This does not validate
                                 or promote the image for production use.
-  --build-arg NAME=VALUE        Supported source-image override; may be repeated.
-  <imageFull>                   Optional local image name:tag.
+  --build-arg NAME=VALUE        Override a marked recipe ARG when inferring the
+                               local source tag; may be repeated (last wins).
+  <imageFull>                   Exact local image name:tag. Overrides automatic lookup. Use it also
+                               for a partial-build tag with a stage suffix.
 
 Singularity runtime option:
   --singularity-module <module> Module used to create the SIF for Podman and
@@ -476,7 +480,21 @@ Singularity runtime option:
                                 not accept an explicit module override.
 
 General:
+  --image-ref-file PATH          Read the exact local name:tag from a build result file.
+                                 Replaces positional image input and --build-arg.
   --help, -h                    Show this help message and exit.
+
+Without a recipe version label, lookup selects one matching live full-build
+record. For multiple matches, select one with --image-ref-file PATH.
+
+Recipe-based lookup reports argument defaults and resolved tag inputs.
+It does not verify how the source image was built.
+
+Example (convert an existing v2606 development image):
+  $thisScript --recipe-dir openfoam/v2606 --engine podman \\
+    --build-arg OF_DEVELOPMENT_BRANCH_TAG=DEV
+
+Exit status: 0 on success; 1 for invalid input, setup, source or build failure.
 USAGE
 }
 
@@ -488,6 +506,7 @@ REGO_IMAGE=""
 singularityModule="singularity/4.3.5-mpi"
 singularityModuleSpecified=false
 positionalArgs=()
+imageRefFile=""
 while [[ $# -gt 0 ]]; do
    case $1 in
       --recipe-dir|-r)
@@ -497,6 +516,14 @@ while [[ $# -gt 0 ]]; do
             exit 1
          fi
          recipeDirInput="$2"
+         shift 2
+         ;;
+      --image-ref-file)
+         if [[ $# -lt 2 || -z $2 || $2 == -* || -n $imageRefFile ]]; then
+            echo 'ERROR: Specify --image-ref-file PATH once.' >&2
+            exit 1
+         fi
+         imageRefFile=$2
          shift 2
          ;;
       --output-dir|-o)
@@ -684,6 +711,48 @@ echo "This directory contains timestamped build artifacts. The latest link ident
 # =============================================================================
 # Registry mode uses --fromRegistryImage. Otherwise, local mode requires Docker
 # or Podman and accepts at most one positional local image reference.
+# Read one version of the builder's six-line record without sourcing it.
+# On success set recordRef, recordId, recordKind and recordNaming for the caller.
+read_image_result() {
+   local path=$1
+   local -a fields=()
+   local refPattern='^[a-z0-9][a-z0-9._-]*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+   [[ -f $path && -r $path ]] || return 1
+   mapfile -t fields < "$path" || return 1
+   [[ ${#fields[@]} -eq 6 && ${fields[0]} =~ $refPattern &&
+      ${fields[1]} =~ ^[a-f0-9]{64}$ && ${fields[2]} == "$ENGINE" &&
+      ${fields[3]} == "$originalRecipePath" && ${fields[0]%%:*} == "$OPENFOAM_FORK" &&
+      ( ${fields[5]} == default || ${fields[5]} == label ) ]] || return 1
+   recordRef=${fields[0]}
+   recordId=${fields[1]}
+   recordKind=${fields[4]}
+   recordNaming=${fields[5]}
+}
+
+# Verify the tag still refers to the recorded image in the selected store.
+image_result_is_live() {
+   local ref=$1 id
+   if [[ $ENGINE == podman ]]; then
+      ref="localhost/$ref"
+   fi
+   id=$("$ENGINE" image inspect --format '{{.Id}}' "$ref" 2>/dev/null) || return 1
+   [[ ${id#sha256:} == "$2" ]]
+}
+
+if [[ -n $imageRefFile ]]; then
+   if [[ -n $REGO_IMAGE || ${#positionalArgs[@]} -gt 0 || ${#buildArgs[@]} -gt 0 ]]; then
+      echo 'ERROR: --image-ref-file cannot be combined with a registry image, positional image, or --build-arg.' >&2
+      exit 1
+   fi
+   originalRecipePath=$(readlink -f -- "$recipeFile") || exit 1
+   if ! read_image_result "$imageRefFile"; then
+      printf 'ERROR: Invalid image result or recipe/engine mismatch: %s\n' "$imageRefFile" >&2
+      exit 1
+   fi
+   expectedResultId=$recordId
+   positionalArgs+=("$recordRef")
+fi
+
 if [[ -n "$REGO_IMAGE" ]]; then
    MODE="registry"
 else
@@ -753,12 +822,9 @@ else
    sourceKind="$ENGINE"
 fi
 buildTimestamp=$(date '+%Y%m%dT%H%M%S%z')
-runArtifactsName="${buildTimestamp}_${sourceKind}"
-runArtifactsDir="${singularityArtifactsDir}/${runArtifactsName}"
-if ! mkdir "$runArtifactsDir"; then
-   echo "ERROR: Cannot create invocation artifact directory: $runArtifactsDir" >&2
-   exit 1
-fi
+# Reserve a separate artifact directory for each conversion invocation.
+runArtifactsDir=$(mktemp -d -- "${singularityArtifactsDir}/${buildTimestamp}_${sourceKind}.XXXXXXXX") || exit 1
+runArtifactsName=${runArtifactsDir##*/}
 
 ln -sfn "$runArtifactsName" "${singularityArtifactsDir}/latest"
 runLog="${runArtifactsDir}/run.log"
@@ -776,135 +842,7 @@ echo "Complete run log: $runLog"
 echo
 
 # =============================================================================
-# Step 1: Resolve the source and output image names
-# =============================================================================
-# Registry and explicit local references provide their own name and tag. When a
-# local reference is omitted, derive both from the recipe Dockerfile defaults.
-((++testNum))
-echo "$thisScript: -----------------------------------------"
-echo "Step $testNum - Resolving image naming"
-if [[ "$MODE" == "registry" ]]; then
-   # Normalize: ensure docker:// prefix
-   if [[ "$REGO_IMAGE" != docker://* ]]; then
-      REGO_IMAGE="docker://${REGO_IMAGE}"
-   fi
-   # Derive imageName and imageTag from the registry path
-   # Strip docker:// prefix, then extract name and tag
-   regoPath="${REGO_IMAGE#docker://}"
-   if [[ "$regoPath" == *:* ]]; then
-      imageTag="${regoPath##*:}"
-      imageNamePath="${regoPath%:*}"
-   else
-      imageTag="latest"
-      imageNamePath="$regoPath"
-   fi
-   # Use the last component of the path as imageName (e.g. "quay.io/org/myimage" -> "myimage")
-   imageName="${imageNamePath##*/}"
-   echo "  Source: --fromRegistryImage"
-   echo "  REGO_IMAGE: $REGO_IMAGE"
-elif [[ -n "$imageFull" ]]; then
-   if [[ "$imageFull" != *:* ]]; then
-      echo "ERROR: Local image must include a tag: $imageFull" >&2
-      usage >&2
-      exit 1
-   fi
-   imageTag="${imageFull##*:}"
-   imageNamePath="${imageFull%:*}"
-   imageName="${imageNamePath##*/}"
-   echo "  Source: positional argument"
-   echo "  imageFull: $imageFull"
-else
-   OF_FORK=$(grep '^ARG OF_FORK=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   OF_VERSION=$(grep '^ARG OF_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   GCC_VERSION=$(grep '^ARG GCC_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   WM_LABEL_SIZE=$(grep '^ARG WM_LABEL_SIZE=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   WM_PRECISION_OPTION=$(grep '^ARG WM_PRECISION_OPTION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   WM_COMPILE_OPTION=$(grep '^ARG WM_COMPILE_OPTION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   OS_VERSION=$(grep '^ARG BASE_IMAGE_OS_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-   MPICH_VERSION=$(grep '^ARG BASE_IMAGE_MPICH_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-
-   # Apply command-line overrides that affect the derived source-image reference.
-   # The last repeated --build-arg value wins.
-   OF_FORK="${buildArgValues[OF_FORK]:-$OF_FORK}"
-   OF_VERSION="${buildArgValues[OF_VERSION]:-$OF_VERSION}"
-   WM_LABEL_SIZE="${buildArgValues[WM_LABEL_SIZE]:-$WM_LABEL_SIZE}"
-   WM_PRECISION_OPTION="${buildArgValues[WM_PRECISION_OPTION]:-$WM_PRECISION_OPTION}"
-   WM_COMPILE_OPTION="${buildArgValues[WM_COMPILE_OPTION]:-$WM_COMPILE_OPTION}"
-   OS_VERSION="${buildArgValues[BASE_IMAGE_OS_VERSION]:-$OS_VERSION}"
-   MPICH_VERSION="${buildArgValues[BASE_IMAGE_MPICH_VERSION]:-$MPICH_VERSION}"
-
-   echo "  Source: Dockerfile defaults and supported build-argument overrides"
-   echo "  OF_FORK: '$OF_FORK'"
-   echo "  OF_VERSION: '$OF_VERSION'"
-   echo "  GCC_VERSION: '$GCC_VERSION'"
-   echo "  WM_LABEL_SIZE: '$WM_LABEL_SIZE'"
-   echo "  WM_PRECISION_OPTION: '$WM_PRECISION_OPTION'"
-   echo "  WM_COMPILE_OPTION: '$WM_COMPILE_OPTION'"
-   echo "  OS_VERSION: '$OS_VERSION'"
-   echo "  MPICH_VERSION: '$MPICH_VERSION'"
-   if [[ -z "$OF_FORK" || -z "$OF_VERSION" || -z "$GCC_VERSION" || \
-         -z "$WM_LABEL_SIZE" || -z "$WM_PRECISION_OPTION" || -z "$WM_COMPILE_OPTION" || \
-         -z "$OS_VERSION" || -z "$MPICH_VERSION" ]]; then
-      echo "✖ Step $testNum FAIL: Failed to extract required variables from Dockerfile"
-      ((totalFailed++))
-      exit 1
-   fi
-
-   # Record only the source-image build-argument overrides requested for this conversion.
-   {
-      echo "# Source-image build-argument overrides requested for this Singularity conversion."
-      if [[ ${#buildArgValues[@]} -eq 0 ]]; then
-         echo "# None. Dockerfile defaults were used."
-      else
-         for argumentName in "${!buildArgValues[@]}"; do
-            printf '%s=%q
-' "$argumentName" "${buildArgValues[$argumentName]}"
-         done | sort
-      fi
-   } > "$sourceBuildArgumentsFile"
-
-   imageName="${OF_FORK}"
-   imageTag="${OF_VERSION}-gcc${GCC_VERSION}${WM_PRECISION_OPTION}Int${WM_LABEL_SIZE}${WM_COMPILE_OPTION}-mpich${MPICH_VERSION}-ubuntu${OS_VERSION}"
-   imageFull="${imageName}:${imageTag}"
-
-   # Explain how each override is handled by this conversion. Tag-forming
-   # arguments identify the existing local source image. Other arguments may
-   # describe how that image was built, but Singularity cannot apply them while
-   # converting the already-built image.
-   declare -A tagFormingBuildArgs=(
-      [OF_FORK]=1
-      [OF_VERSION]=1
-      [GCC_VERSION]=1
-      [WM_LABEL_SIZE]=1
-      [WM_PRECISION_OPTION]=1
-      [WM_COMPILE_OPTION]=1
-      [BASE_IMAGE_OS_VERSION]=1
-      [BASE_IMAGE_MPICH_VERSION]=1
-   )
-   for argumentName in "${!buildArgValues[@]}"; do
-      if [[ -v "tagFormingBuildArgs[$argumentName]" ]]; then
-         echo "NOTICE: --build-arg ${argumentName}=${buildArgValues[$argumentName]} is used to identify the local source-image tag."
-      else
-         echo "NOTICE: --build-arg ${argumentName}=${buildArgValues[$argumentName]} is accepted by the selected recipe but does not form part of the image tag."
-         echo "        It is not applied during the Singularity conversion; the existing local image '${imageFull}' will be converted."
-      fi
-   done
-fi
-echo "  imageName: $imageName"
-echo "  imageTag:  $imageTag"
-expectedSourcePrefix="${OPENFOAM_FORK}:${OPENFOAM_VERSION}"
-resolvedSourceName="${imageName}:${imageTag}"
-if [[ "$resolvedSourceName" != "${expectedSourcePrefix}"* ]]; then
-   echo "✖ Step $testNum FAIL: Source image name does not match the configured OpenFOAM identity"
-   echo "  Source image name: $resolvedSourceName"
-   echo "  Required prefix:  $expectedSourcePrefix"
-   ((totalFailed++)); exit 1
-fi
-echo "✓ Step $testNum PASS: Source image name starts with '$expectedSourcePrefix'"
-echo
-
-# =============================================================================
-# Step 2: Set up the local source-image engine
+# Step 1: Set up the local source-image engine
 # =============================================================================
 # This step is skipped for registry mode. Docker Desktop is started when needed,
 # while Pawsey Podman builds source the site container setup script.
@@ -950,7 +888,7 @@ build_service_environment
 echo
 
 # =============================================================================
-# Step 3: Confirm that the local container engine is accessible
+# Step 2: Confirm that the local container engine is accessible
 # =============================================================================
 # Registry mode does not need a local engine. Podman also requires XDG_DATA_HOME
 # to have been initialized by the Pawsey setup script.
@@ -979,6 +917,300 @@ else
    fi
    echo "✓ Step $testNum PASS"
 fi
+echo
+
+# =============================================================================
+# Step 3: Resolve the source and output image names
+# =============================================================================
+# Registry and explicit local references provide their own name and tag. When a
+# local reference is omitted, derive its tag from the recipe OCI version label.
+((++testNum))
+echo "$thisScript: -----------------------------------------"
+echo "Step $testNum - Resolving image naming"
+sourceNaming="explicit reference"
+if [[ -n $imageRefFile ]]; then
+   sourceNaming="build result file"
+fi
+if [[ "$MODE" == "registry" ]]; then
+   # Normalize: ensure docker:// prefix
+   if [[ "$REGO_IMAGE" != docker://* ]]; then
+      REGO_IMAGE="docker://${REGO_IMAGE}"
+   fi
+   # Derive imageName and imageTag from the registry path
+   # Strip docker:// prefix, then extract name and tag
+   regoPath="${REGO_IMAGE#docker://}"
+   if [[ "$regoPath" == *:* ]]; then
+      imageTag="${regoPath##*:}"
+      imageNamePath="${regoPath%:*}"
+   else
+      imageTag="latest"
+      imageNamePath="$regoPath"
+   fi
+   # Use the last component of the path as imageName (e.g. "quay.io/org/myimage" -> "myimage")
+   imageName="${imageNamePath##*/}"
+   echo "  Source: --fromRegistryImage"
+   echo "  REGO_IMAGE: $REGO_IMAGE"
+elif [[ -n "$imageFull" ]]; then
+   if [[ "$imageFull" != *:* ]]; then
+      echo "ERROR: Local image must include a tag: $imageFull" >&2
+      usage >&2
+      exit 1
+   fi
+   imageTag="${imageFull##*:}"
+   imageNamePath="${imageFull%:*}"
+   imageName="${imageNamePath##*/}"
+   echo "  Source: positional argument"
+   echo "  imageFull: $imageFull"
+else
+   # Expand only ${NAME} references to already resolved global ARG values.
+   # Write the result to stdout; reject unknown names and unsupported expressions
+   # without evaluating shell code or expanding any text supplied as an override.
+   expand_recipe_value() {
+      local remaining=$1 result='' name
+      local -n recipeValues=$3
+      local referencePattern='^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$'
+      while [[ $remaining == *'$'* ]]; do
+         result+=${remaining%%\$*}
+         remaining='$'${remaining#*\$}
+         if [[ ! $remaining =~ $referencePattern ]]; then
+            printf 'ERROR: Unsupported recipe substitution in %s: %s\n' "$2" "$1" >&2
+            return 1
+         fi
+         name=${BASH_REMATCH[1]}
+         remaining=${BASH_REMATCH[2]}
+         if [[ ! -v 'recipeValues[$name]' ]]; then
+            printf 'ERROR: %s refers to an unresolved global ARG: %s\n' "$2" "$name" >&2
+            return 1
+         fi
+         result+=${recipeValues[$name]}
+      done
+      printf '%s' "$result$remaining"
+   }
+
+   # Read one single-line recipe value: double-quoted or an unquoted token.
+   # Reject Dockerfile syntax outside this contract rather than guess its meaning.
+   read_recipe_value() {
+      local value=$1
+      local quotedPattern='^"([^"\\]*)"[[:space:]]*$'
+      local tokenPattern='^([^[:space:]"\\]+)[[:space:]]*$'
+      if [[ $value =~ $quotedPattern ]]; then
+         value=${BASH_REMATCH[1]}
+      elif [[ $value =~ $tokenPattern && $value != *"'"* ]]; then
+         value=${BASH_REMATCH[1]}
+      else
+         printf 'ERROR: Unsupported recipe value for %s: %s\n' "$2" "$value" >&2
+         return 1
+      fi
+      expand_recipe_value "$value" "$2" "${3:-effectiveRecipeArgs}"
+   }
+
+   # Resolve global arguments in declaration order. Use separate maps so an
+   # override of a dependency changes the effective value but not the default.
+   # Stop before stage-local ARGs, and keep the first occurrence of each name.
+   declare -a globalRecipeArgNames=()
+   declare -A seenGlobalRecipeArgs=() defaultRecipeArgs=() unresolvedRecipeDefaults=()
+   declare -A effectiveRecipeArgs=()
+   globalArgPattern='^[[:space:]]*[Aa][Rr][Gg][[:space:]]+([A-Za-z_][A-Za-z0-9_]*)(=(.*))?$'
+   while IFS= read -r recipeLine || [[ -n $recipeLine ]]; do
+      recipeLine=${recipeLine%$'\r'}
+      if [[ $recipeLine =~ ^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]] ]]; then
+         break
+      fi
+      if [[ $recipeLine =~ $globalArgPattern ]]; then
+         argumentName=${BASH_REMATCH[1]}
+         defaultAssignment=${BASH_REMATCH[2]}
+         defaultValue=${BASH_REMATCH[3]}
+         if [[ ! -v 'seenGlobalRecipeArgs[$argumentName]' ]]; then
+            globalRecipeArgNames+=("$argumentName")
+            seenGlobalRecipeArgs[$argumentName]=1
+         fi
+
+         # Resolve the unmodified default for reporting only. A CLI override may
+         # still make the effective value resolvable if this default is unsupported.
+         unset 'unresolvedRecipeDefaults[$argumentName]'
+         if [[ -n $defaultAssignment ]]; then
+            if [[ -z $defaultValue ]]; then
+               defaultRecipeArgs[$argumentName]=''
+            elif resolvedDefault=$(read_recipe_value "$defaultValue" "ARG $argumentName" defaultRecipeArgs 2>/dev/null); then
+               defaultRecipeArgs[$argumentName]=$resolvedDefault
+            else
+               unset 'defaultRecipeArgs[$argumentName]'
+               unresolvedRecipeDefaults[$argumentName]=1
+            fi
+         else
+            unset 'defaultRecipeArgs[$argumentName]'
+         fi
+
+         if [[ -v 'buildArgValues[$argumentName]' ]]; then
+            effectiveRecipeArgs[$argumentName]=${buildArgValues[$argumentName]}
+         elif [[ -n $defaultAssignment ]]; then
+            if [[ -n $defaultValue ]]; then
+               effectiveRecipeArgs[$argumentName]=$(read_recipe_value "$defaultValue" "ARG $argumentName") || exit 1
+            else
+               effectiveRecipeArgs[$argumentName]=''
+            fi
+         else
+            unset 'effectiveRecipeArgs[$argumentName]'
+         fi
+      fi
+   done < "$recipeFile"
+
+   # Report each global declaration in recipe order, without executing its value.
+   # Defaults are resolved without overrides; show unset and empty distinctly.
+   # An unsupported default masked by an override is reported, not executed.
+   print_recipe_arguments() {
+      local argumentName defaultDisplay resolvedDisplay overridable
+      printf '%s\n' "$1"
+      for argumentName in "${globalRecipeArgNames[@]}"; do
+         defaultDisplay='<unset>'
+         resolvedDisplay='<unset>'
+         overridable=no
+         if [[ -v 'unresolvedRecipeDefaults[$argumentName]' ]]; then
+            defaultDisplay='<unresolved>'
+         elif [[ -v 'defaultRecipeArgs[$argumentName]' ]]; then
+            printf -v defaultDisplay '%q' "${defaultRecipeArgs[$argumentName]}"
+         fi
+         if [[ -v 'effectiveRecipeArgs[$argumentName]' ]]; then
+            printf -v resolvedDisplay '%q' "${effectiveRecipeArgs[$argumentName]}"
+         fi
+         if [[ -v 'supportedBuildArgs[$argumentName]' ]]; then
+            overridable=yes
+         fi
+         printf '  %s: default=%s resolved=%s user-overridable=%s\n' \
+            "$argumentName" "$defaultDisplay" "$resolvedDisplay" "$overridable"
+      done
+   }
+
+   # The validation configuration still controls the expected OpenFOAM identity.
+   OF_FORK=${effectiveRecipeArgs[OF_FORK]:-}
+   OF_VERSION=${effectiveRecipeArgs[OF_VERSION]:-}
+   if [[ -z $OF_FORK || -z $OF_VERSION ]]; then
+      echo 'ERROR: The selected recipe must resolve both OF_FORK and OF_VERSION.' >&2
+      exit 1
+   fi
+   # Check recipe identity independently of how the recipe formats its tag.
+   if [[ $OF_FORK != "$OPENFOAM_FORK" || $OF_VERSION != "$OPENFOAM_VERSION" ]]; then
+      printf 'ERROR: Recipe identity %s:%s does not match configured identity %s:%s.\n' \
+         "$OF_FORK" "$OF_VERSION" "$OPENFOAM_FORK" "$OPENFOAM_VERSION" >&2
+      exit 1
+   fi
+
+   # Resolve the same standalone OCI version label used by the container builder.
+   versionLabelFound=false
+   labelKeyPattern='(^|[[:space:]])org\.opencontainers\.image\.version([[:space:]]|=|$)'
+   versionLabelPattern='^[[:space:]]*[Ll][Aa][Bb][Ee][Ll][[:space:]]+org\.opencontainers\.image\.version=(.*)$'
+   labelInstruction=false
+   recipeContinuation=false
+   while IFS= read -r recipeLine || [[ -n $recipeLine ]]; do
+      recipeLine=${recipeLine%$'\r'}
+      if [[ $recipeLine =~ ^[[:space:]]*# || $recipeLine =~ ^[[:space:]]*$ ]]; then
+         continue
+      fi
+      if [[ $recipeContinuation == false && $recipeLine =~ ^[[:space:]]*[Ll][Aa][Bb][Ee][Ll][[:space:]] ]]; then
+         labelInstruction=true
+      elif [[ $recipeContinuation == false ]]; then
+         labelInstruction=false
+      fi
+      if [[ $labelInstruction == true && $recipeLine =~ $labelKeyPattern ]]; then
+         if [[ $versionLabelFound == true || $recipeContinuation == true || ! $recipeLine =~ $versionLabelPattern ]]; then
+            echo 'ERROR: The recipe must define the OCI version label once as a standalone LABEL instruction.' >&2
+            exit 1
+         fi
+         versionLabelFound=true
+         imageTag=$(read_recipe_value "${BASH_REMATCH[1]}" 'org.opencontainers.image.version') || exit 1
+      fi
+      if [[ $recipeLine == *\\ ]]; then
+         recipeContinuation=true
+      else
+         recipeContinuation=false
+      fi
+   done < "$recipeFile"
+
+   # Default references cannot be recomputed. Inspect only records from this
+   # recipe's container artifacts, never the latest link or image timestamps.
+   if [[ $versionLabelFound == false ]]; then
+      if [[ ${#buildArgValues[@]} -gt 0 ]]; then
+         echo 'ERROR: Recipe overrides cannot identify an unlabeled build. Select --image-ref-file without --build-arg.' >&2
+         exit 1
+      fi
+      originalRecipePath=$(readlink -f -- "$recipeFile") || exit 1
+      matchingImageResults=()
+      matchingImageRefs=()
+      matchingImageIds=()
+      for candidate in "$recipeDir"/artifacts/container/*/image-ref.txt; do
+         [[ ! -L ${candidate%/*} ]] || continue
+         if read_image_result "$candidate" && [[ $recordKind == full && $recordNaming == default ]] &&
+            image_result_is_live "$recordRef" "$recordId"; then
+            matchingImageResults+=("$candidate")
+            matchingImageRefs+=("$recordRef")
+            matchingImageIds+=("$recordId")
+         fi
+      done
+      if [[ ${#matchingImageResults[@]} -ne 1 ]]; then
+         echo 'ERROR: Expected one live default-tag build for this recipe and engine.' >&2
+         if [[ ${#matchingImageResults[@]} -gt 1 ]]; then
+            for i in "${!matchingImageResults[@]}"; do
+               printf '  %s  %s\n' "${matchingImageRefs[$i]}" "${matchingImageResults[$i]}" >&2
+            done
+         fi
+         echo '       Use --image-ref-file PATH or pass the exact existing local name:tag.' >&2
+         exit 1
+      fi
+      imageRefFile=${matchingImageResults[0]}
+      expectedResultId=${matchingImageIds[0]}
+      imageTag=${matchingImageRefs[0]#*:}
+      echo "Selected default-tag build: ${matchingImageRefs[0]} ($imageRefFile)"
+   fi
+   imageTagPattern='^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$'
+   if [[ ! $imageTag =~ $imageTagPattern ]]; then
+      printf 'ERROR: Invalid container image tag: %s\n' "$imageTag" >&2
+      exit 1
+   fi
+
+   imageName="$OF_FORK"
+   imageFull="${imageName}:${imageTag}"
+   if [[ $versionLabelFound == false ]]; then
+      sourceNaming='build result file'
+   else
+      sourceNaming='recipe OCI version label'
+   fi
+   if [[ $versionLabelFound == true ]]; then
+      echo "  Source: $sourceNaming and effective recipe ARG values"
+      print_recipe_arguments "Values used to resolve the source tag (not verified build settings):"
+
+      # Record requested overrides for provenance. They are never conversion flags.
+      {
+         echo "# Source-image build-argument overrides requested for this Singularity conversion."
+         if [[ ${#buildArgValues[@]} -eq 0 ]]; then
+            echo "# None. Dockerfile defaults were used."
+         else
+            for argumentName in "${!buildArgValues[@]}"; do
+               printf '%s=%q\n' "$argumentName" "${buildArgValues[$argumentName]}"
+            done | sort
+         fi
+      } > "$sourceBuildArgumentsFile" || exit 1
+      if [[ ${#buildArgValues[@]} -gt 0 ]]; then
+         echo "NOTICE: Recipe overrides are used only to resolve the existing source reference; none are applied during conversion."
+      fi
+   fi
+fi
+echo "  imageName: $imageName"
+echo "  imageTag:  $imageTag"
+expectedSourcePrefix="${OPENFOAM_FORK}:${OPENFOAM_VERSION}"
+resolvedSourceName="${imageName}:${imageTag}"
+# The recipe controls tag spelling. For a build result, check the repository
+# identity without imposing a version prefix on a recipe-defined tag.
+if [[ $sourceNaming == 'build result file' && $imageName != "$OPENFOAM_FORK" ]]; then
+   printf 'ERROR: Build result repository %s does not match configured fork %s.\n' "$imageName" "$OPENFOAM_FORK" >&2
+   exit 1
+fi
+if [[ "$sourceNaming" == "explicit reference" && "$resolvedSourceName" != "${expectedSourcePrefix}"* ]]; then
+   echo "✖ Step $testNum FAIL: Source image name does not match the configured OpenFOAM identity"
+   echo "  Source image name: $resolvedSourceName"
+   echo "  Required prefix:  $expectedSourcePrefix"
+   ((totalFailed++)); exit 1
+fi
+echo "✓ Step $testNum PASS: Resolved source image using $sourceNaming"
 echo
 
 # =============================================================================
@@ -1036,6 +1268,10 @@ if [[ "$MODE" == "registry" ]]; then
    echo "Step $testNum skipped. Not needed for --fromRegistryImage (image is in a remote registry)"
 else
    echo "Step $testNum - Verifying image $imageFull exists in $ENGINE local registry"
+   if [[ -n ${expectedResultId:-} ]] && ! image_result_is_live "$imageFull" "$expectedResultId"; then
+      printf 'ERROR: Missing image or reassigned tag in result %s: %s\n' "$imageRefFile" "$imageFull" >&2
+      exit 1
+   fi
    if [[ $ENGINE == "podman" ]]; then
       imageLocal="localhost/${imageFull}"
    else
@@ -1177,13 +1413,13 @@ fi
 imageSif="${directorySif}/${imageName}--${imageTag}.sif"
 imageSifName=$(basename "$imageSif")
 expectedSifPrefix="${OPENFOAM_FORK}--${OPENFOAM_VERSION}"
-if [[ "$imageSifName" != "${expectedSifPrefix}"*.sif ]]; then
+if [[ "$sourceNaming" == "explicit reference" && "$imageSifName" != "${expectedSifPrefix}"*.sif ]]; then
    echo "✖ Step $testNum FAIL: Generated SIF filename does not match the configured OpenFOAM identity"
    echo "  Generated filename: $imageSifName"
    echo "  Required pattern:   ${expectedSifPrefix}*.sif"
    ((totalFailed++)); exit 1
 fi
-echo "✓ Step $testNum: Generated SIF filename matches '${expectedSifPrefix}*.sif'"
+echo "✓ Step $testNum: Generated SIF filename: $imageSifName"
 logFile="$buildLog"
 if [[ -f "$imageSif" ]]; then mv "$imageSif" "${imageSif}.bak"; fi
 echo "$thisScript: -----------------------------------------"
@@ -1247,11 +1483,12 @@ if [[ -f "$imageSif" && $buildExit -eq 0 ]]; then
       echo "Source image: $singularitySource"
       echo "Source image name: $imageName"
       echo "Source image tag: $imageTag"
-      if [[ -n "${GCC_VERSION:-}" ]]; then
-         echo "GCC version: $GCC_VERSION"
-         echo "WM label size: $WM_LABEL_SIZE"
-         echo "WM precision option: $WM_PRECISION_OPTION"
-         echo "WM compile option: $WM_COMPILE_OPTION"
+      echo "Source naming: $sourceNaming"
+      if [[ $sourceNaming == 'build result file' ]]; then
+         echo "Source build result: $imageRefFile"
+         echo "Source image ID: $expectedResultId"
+      fi
+      if [[ "$sourceNaming" == "recipe OCI version label" ]]; then
          echo "Source build-argument overrides: $sourceBuildArgumentsFile"
       fi
       echo "SIF image: $imageSif"

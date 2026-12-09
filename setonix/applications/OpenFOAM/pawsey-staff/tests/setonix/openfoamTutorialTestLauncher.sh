@@ -22,7 +22,8 @@
 # script loads the same selected runtime independently inside its own job.
 #
 # The launcher creates one persistent artifact directory for the invocation and
-# passes it to every stage. It also supplies one shared host work root, submits
+# passes it to every stage. The default work root uses the same unique basename.
+# All stages share that work root. The launcher submits
 # the solver with an afterok dependency on preparation, waits for both jobs
 # unless --submit-only is used, and reports one overall PASS or FAIL result.
 # Each version-specific script remains responsible for validating its own stage
@@ -320,22 +321,31 @@ done
 
 # --- Create persistent artifacts and the shared case workspace
 runTimestamp=$(date '+%Y%m%dT%H%M%S%z')
-runId="${CI_PIPELINE_ID:-${runTimestamp}_$$}"
+# Keep the pipeline ID as a readable prefix, not as the unique identifier.
+runPrefix="${runTimestamp}"
+if [[ -n ${CI_PIPELINE_ID:-} ]]; then
+   if [[ ! $CI_PIPELINE_ID =~ ^[0-9]+$ ]]; then
+      echo "ERROR: CI_PIPELINE_ID must be numeric." >&2
+      exit 1
+   fi
+   runPrefix="${CI_PIPELINE_ID}_${runTimestamp}"
+fi
 tutorialArtifactsDir="${recipeDir}/artifacts/tests/tutorial"
-mkdir -p "$tutorialArtifactsDir"
+mkdir -p -- "$tutorialArtifactsDir" || exit 1
 latestLink="${tutorialArtifactsDir}/latest"
 if [[ -e "$latestLink" && ! -L "$latestLink" ]]; then
    echo "ERROR: Refusing to remove non-symbolic-link path: $latestLink" >&2
    exit 1
 fi
-rm -f "$latestLink" || { echo "ERROR: Failed to remove latest link: $latestLink" >&2; exit 1; }
-echo "This directory contains timestamped tutorial-test artifacts. The latest link identifies the most recent tracked test invocation. If the link is absent, the most recent command failed before invocation tracking was established." > "${tutorialArtifactsDir}/README.txt"
-# Include the runtime type in the invocation directory without embedding module
-# names or image paths in filesystem names.
-runArtifactsName="${runId}_${artifactRuntimeName}"
-runArtifactsDir="${tutorialArtifactsDir}/${runArtifactsName}"
-mkdir "$runArtifactsDir" || { echo "ERROR: Could not create artifact directory: $runArtifactsDir" >&2; exit 1; }
-ln -sfn "$runArtifactsName" "$latestLink"
+# Reserve a unique directory before starting any stage, even within one CI pipeline.
+if ! runArtifactsDir=$(mktemp -d -- "${tutorialArtifactsDir}/${runPrefix}_${artifactRuntimeName}.XXXXXXXX"); then
+   echo "ERROR: Cannot create a unique tutorial artifact directory under: $tutorialArtifactsDir" >&2
+   exit 1
+fi
+runArtifactsName=${runArtifactsDir##*/}
+# Replace the link itself without first removing it or writing through it.
+ln -sfnT -- "$runArtifactsName" "$latestLink" || exit 1
+echo "This directory contains timestamped tutorial-test artifacts. The latest link identifies the most recently registered invocation." > "${tutorialArtifactsDir}/README.txt"
 runLog="${runArtifactsDir}/launcher.run.log"
 statusFile="${runArtifactsDir}/status.txt"
 testDetailsFile="${runArtifactsDir}/test-details.txt"
@@ -355,12 +365,17 @@ exec > >(tee "$runLog") 2>&1
 
 if [[ -n "$workRootInput" ]]; then
    workRoot=$(realpath -m "$workRootInput")
+   mkdir -p -- "$workRoot" || exit 1
 else
+   # Pair the scratch workspace with the unique artifact directory. Refuse to
+   # reuse an existing default workspace rather than touch another run's case.
    baseWorkDir=${MYSCRATCH:-${TMPDIR:-$HOME}}
-   workRoot="${baseWorkDir}/OpenFOAM-functional-tests/${USER}-${OPENFOAM_VERSION}/${runId}"
+   workParent="${baseWorkDir}/OpenFOAM-functional-tests/${USER}-${OPENFOAM_VERSION}"
+   workRoot="${workParent}/${runArtifactsName}"
+   mkdir -p -- "$workParent" || exit 1
+   mkdir -- "$workRoot" || exit 1
 fi
 outputDir="$runArtifactsDir"
-mkdir -p "$workRoot"
 
 # Report the complete resolved test context consistently in persistent details,
 # submission summaries, and final success or failure summaries.

@@ -11,8 +11,22 @@
 ARG OF_FORK="openfoam"
 # USER_BUILD_ARG
 ARG OF_VERSION="v2412"
+# Select the OpenFOAM source and mark development images in their version label.
+# Empty: official release. DEV: development branch. Other values are rejected.
+# The OF_VERSION setting still names the installation tree and selects the ThirdParty baseline.
+# USER_BUILD_ARG
+ARG OF_DEVELOPMENT_BRANCH_TAG=""
+#ARG OF_DEVELOPMENT_BRANCH_TAG="DEV"
+# Pin the development branch to a specific Git commit for reproducible source selection.
+# Empty: use the latest commit on the develop branch.
+# Nonempty: check out the specified commit instead of the current branch tip.
+# The default SHA identifies a previously validated development revision.
+# USER_BUILD_ARG
+ARG OF_DEVELOPMENT_COMMIT=""
+#ARG OF_DEVELOPMENT_COMMIT="xxxxx"
 # GCC version fixed for this recipe and used for package installation, compiler selection, validation and image naming
 # GCC 13 is the default compiler for Ubuntu 24.04 and is used explicitly to make the selected compiler family reproducible.
+# USER_BUILD_ARG
 ARG GCC_VERSION="13"
 
 # 0.2 OpenFOAM compilation settings supported as user build-argument overrides
@@ -60,7 +74,7 @@ FROM $BASE_IMAGE_FULL AS basic_stage
  &&  apt-get -y --no-install-recommends install \
             vim time \
             cron gosu \
-            bc curl wget \
+            bc curl wget git \
 # cleaning at the end:
  && apt-get clean all \
  && rm -r /var/lib/apt/lists/*
@@ -178,14 +192,48 @@ FROM install_dependencies AS download
 # C.1 Download
 # Recall global definitions made at the top
 ARG OF_VERSION
+ARG OF_DEVELOPMENT_BRANCH_TAG
+ARG OF_DEVELOPMENT_COMMIT
 ARG OF_INSTALL_DIR
-#Change to the installation dir, download OpenFOAM and untar
+# Change to the installation directory. Keep the directory layout identical
+# for release and development builds so downstream build stages remain shared.
 WORKDIR $OF_INSTALL_DIR
-RUN wget --no-hsts -O OpenFOAM-${OF_VERSION}.tgz \
-    "https://sourceforge.net/projects/openfoam/files/OpenFOAM-${OF_VERSION}.tgz/download" \
- && tar -xvzf OpenFOAM-${OF_VERSION}.tgz \
- && rm -f OpenFOAM-${OF_VERSION}.tgz
 
+# Select the release tag or development branch. A pinned development commit is
+# fetched explicitly because a shallow clone of develop contains only its tip.
+# Validate the complete SHA and reject a pin when selecting the official release.
+# Both modes retain the versioned installation directory and record the full SHA.
+RUN if [ "${OF_DEVELOPMENT_BRANCH_TAG}" = "DEV" ]; then \
+      sourceReference="develop"; \
+      if [ -n "${OF_DEVELOPMENT_COMMIT}" ]; then \
+        if ! printf '%s\n' "${OF_DEVELOPMENT_COMMIT}" | grep -Eq '^[[:xdigit:]]{40}$'; then \
+          echo "ERROR: OF_DEVELOPMENT_COMMIT must be empty or a full 40-character SHA." >&2; \
+          exit 1; \
+        fi; \
+      fi; \
+    elif [ -z "${OF_DEVELOPMENT_BRANCH_TAG}" ]; then \
+      if [ -n "${OF_DEVELOPMENT_COMMIT}" ]; then \
+        echo "ERROR: OF_DEVELOPMENT_COMMIT requires OF_DEVELOPMENT_BRANCH_TAG=DEV." >&2; \
+        exit 1; \
+      fi; \
+      sourceReference="OpenFOAM-${OF_VERSION}"; \
+    else \
+      echo "ERROR: OF_DEVELOPMENT_BRANCH_TAG must be empty or DEV." >&2; \
+      exit 1; \
+    fi \
+ && git clone --branch "${sourceReference}" --single-branch --depth 1 \
+      https://gitlab.com/openfoam/core/openfoam.git "OpenFOAM-${OF_VERSION}" \
+ && if [ -n "${OF_DEVELOPMENT_COMMIT}" ]; then \
+      git -C "OpenFOAM-${OF_VERSION}" fetch --depth 1 origin "${OF_DEVELOPMENT_COMMIT}" \
+      && git -C "OpenFOAM-${OF_VERSION}" checkout --detach "${OF_DEVELOPMENT_COMMIT}" \
+      && test "$(git -C "OpenFOAM-${OF_VERSION}" rev-parse HEAD)" = "${OF_DEVELOPMENT_COMMIT}"; \
+    fi \
+ && git -C "OpenFOAM-${OF_VERSION}" rev-parse HEAD \
+      > "OpenFOAM-${OF_VERSION}/source-commit.txt"
+
+# Keep the versioned ThirdParty source baseline in both modes. A moving
+# development checkout may eventually require a newer ThirdParty baseline;
+# such compatibility must be checked when updating OF_VERSION.
 RUN wget --no-hsts -O ThirdParty-${OF_VERSION}.tgz \
     "https://sourceforge.net/projects/openfoam/files/ThirdParty-${OF_VERSION}.tgz/download" \
  && tar -xvzf ThirdParty-${OF_VERSION}.tgz \
@@ -1130,6 +1178,8 @@ COPY $RECIPE_FILE \
 # RUN instruction immediately below.
 ARG OF_FORK
 ARG OF_VERSION
+ARG OF_DEVELOPMENT_BRANCH_TAG
+ARG OF_DEVELOPMENT_COMMIT
 ARG GCC_VERSION
 ARG WM_LABEL_SIZE
 ARG WM_PRECISION_OPTION
@@ -1288,6 +1338,8 @@ RUN find "$IMAGE_BUILD_INFO_DIR" -type d -exec chmod 0755 {} + \
 # Recall global definitions made at the top
 ARG OF_FORK
 ARG OF_VERSION
+ARG OF_DEVELOPMENT_BRANCH_TAG
+ARG OF_DEVELOPMENT_COMMIT
 ARG GCC_VERSION
 ARG WM_LABEL_SIZE
 ARG WM_PRECISION_OPTION
@@ -1297,9 +1349,13 @@ ARG BASE_IMAGE_OS_VERSION
 ARG IMAGE_BUILD_INFO_DIR
 
 # Labels:
+# The DEV suffix and optional pinned SHA identify the selected source without
+# changing OpenFOAM installation paths or its internal WM_PROJECT_VERSION.
+# The full pinned commit is included in the image version for traceability;
+# an unpinned moving develop branch has no SHA suffix in this label.
 LABEL org.opencontainers.image.authors="Alexis Espinosa <Alexis.Espinosa@pawsey.org.au>"
 LABEL org.opencontainers.image.title="${OF_FORK}"
-LABEL org.opencontainers.image.version="${OF_VERSION}-gcc${GCC_VERSION}${WM_PRECISION_OPTION}Int${WM_LABEL_SIZE}${WM_COMPILE_OPTION}-mpich${BASE_IMAGE_MPICH_VERSION}-ubuntu${BASE_IMAGE_OS_VERSION}"
+LABEL org.opencontainers.image.version="${OF_VERSION}${OF_DEVELOPMENT_BRANCH_TAG}${OF_DEVELOPMENT_COMMIT}-gcc${GCC_VERSION}${WM_PRECISION_OPTION}Int${WM_LABEL_SIZE}${WM_COMPILE_OPTION}-mpich${BASE_IMAGE_MPICH_VERSION}-ubuntu${BASE_IMAGE_OS_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/PawseySC/pawsey-containers"
 LABEL au.org.pawsey.image.build-info-dir="${IMAGE_BUILD_INFO_DIR}"
 

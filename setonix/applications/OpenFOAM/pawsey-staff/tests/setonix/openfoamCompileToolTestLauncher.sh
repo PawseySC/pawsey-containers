@@ -36,7 +36,7 @@
 #
 # Each invocation stores evidence below:
 #
-#   <recipe-dir>/artifacts/tests/compile-tool/<timestamp>_<runtime>/
+#   <recipe-dir>/artifacts/tests/compile-tool/<timestamp>_<runtime>.<unique-suffix>/
 #
 # Examples:
 #
@@ -373,14 +373,15 @@ rm -f "$latestLink" || {
 }
 echo "This directory contains timestamped compile-tool test artifacts. The latest link identifies the most recent launcher invocation." > "${artifactsRoot}/README.txt"
 
+# Reserve a unique directory before submission, even when two launchers
+# for this recipe and runtime start in the same second.
 timestamp=$(date '+%Y%m%dT%H%M%S%z')
-runName="${timestamp}_${artifactRuntimeName}"
-runDir="${artifactsRoot}/${runName}"
-mkdir "$runDir" || {
-   echo "ERROR: Cannot create artifact directory: $runDir" >&2
+runDir=$(mktemp -d -- "${artifactsRoot}/${timestamp}_${artifactRuntimeName}.XXXXXXXX") || {
+   echo "ERROR: Cannot create a unique artifact directory under: $artifactsRoot" >&2
    exit 1
 }
-ln -sfn "$runName" "$latestLink"
+runName=${runDir##*/}
+ln -sfnT "$runName" "$latestLink"
 
 launcherLog="${runDir}/launcher.run.log"
 statusFile="${runDir}/status.txt"

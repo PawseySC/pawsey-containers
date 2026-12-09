@@ -34,13 +34,19 @@
 #
 #   PARAVIEW_BUILD_LOG='NO_CHECK'
 #
-# The script reads the OpenFOAM fork, OpenFOAM version, compiler version,
-# OpenFOAM compilation settings, operating-system version, and MPICH version
-# from Dockerfile ARG instructions. These values define the generated image name.
+# Global recipe ARG defaults and permitted overrides define the image identity.
+# The recipe OCI version label supplies the base tag using resolved ARG values.
+# If the label is absent, the builder generates OF_VERSION-default-<unique-id>.
+# An unsupported or unresolvable label is an error, not a fallback request.
+# The pre-build summary distinguishes recipe defaults from resolved values.
 # Only ARG instructions marked with USER_BUILD_ARG in the selected recipe can be
 # overridden with --build-arg. Unknown arguments and fixed recipe arguments are
 # rejected before the container engine is started. Repeated supported build
 # arguments are accepted and the last supplied value is used.
+#
+# Successful builds record the exact image reference and ID in their invocation
+# artifacts. --image-ref-file publishes a copy for a caller without replacing it.
+# The caller supplies a new path; existing result files are never overwritten.
 #
 # Docker and Podman use cached build layers by default. Supply --no-cache to make
 # the selected engine execute every Dockerfile instruction without reusing cached
@@ -622,7 +628,13 @@ Options:
   --build-arg NAME=VALUE        Override a Dockerfile ARG marked with USER_BUILD_ARG; may be repeated
   --target <stageName>          Build a specific named Dockerfile stage
   --targetFrom <startingStage>  Replace the selected target stage base; requires --target
+  --image-ref-file PATH          Copy the successful image result to PATH; PATH must not exist
   --help, -h                    Show this help message and exit
+
+Image tags use a standalone recipe OCI version label with \${NAME} references
+to global ARG values, or OF_VERSION-default-<unique-id> if the label is absent.
+Partial-build suffixes are appended to either base tag.
+The builder reports global argument defaults, resolved values and override eligibility.
 USAGE
 }
 
@@ -632,6 +644,7 @@ USAGE
 ENGINE=""
 stageName=""
 stageFrom=""
+imageRefFile=""
 while [[ $# -gt 0 ]]; do
    case $1 in
       --recipe-dir|-r)
@@ -649,6 +662,14 @@ while [[ $# -gt 0 ]]; do
             usage
             exit 1
          fi
+         shift 2
+         ;;
+      --image-ref-file)
+         if [[ $# -lt 2 || -z $2 || $2 == -* || -n $imageRefFile ]]; then
+            echo 'ERROR: Specify --image-ref-file PATH once.' >&2
+            exit 1
+         fi
+         imageRefFile=$2
          shift 2
          ;;
       --no-cache)
@@ -718,6 +739,18 @@ if [[ ! -d "$recipeDirInput" ]]; then
    exit 1
 fi
 recipeDir=$(cd -- "$recipeDirInput" && pwd)
+# Resolve the caller's destination before any build-context changes.
+if [[ -n $imageRefFile ]]; then
+   if [[ $imageRefFile == */ || -e $imageRefFile || -L $imageRefFile ]]; then
+      printf 'ERROR: Image reference destination must be a new file: %s\n' "$imageRefFile" >&2
+      exit 1
+   fi
+   if ! imageRefParent=$(cd -- "$(dirname -- "$imageRefFile")" && pwd) || [[ ! -w $imageRefParent ]]; then
+      printf 'ERROR: Image reference file requires an existing writable parent: %s\n' "$imageRefFile" >&2
+      exit 1
+   fi
+   imageRefFile="$imageRefParent/$(basename -- "$imageRefFile")"
+fi
 recipeFile=""
 tmpDir="${recipeDir}/tmp"
 artifactsRootDir="${recipeDir}/artifacts"
@@ -754,9 +787,9 @@ elif [[ -n "$stageName" ]]; then
 else
    buildKind="full"
 fi
-runArtifactsName="${buildTimestamp}_${ENGINE}_${buildKind}"
-runArtifactsDir="${artifactsDir}/${runArtifactsName}"
-mkdir -p "$runArtifactsDir"
+# Reserve a unique directory even when two invocations start in the same second.
+runArtifactsDir=$(mktemp -d -- "${artifactsDir}/${buildTimestamp}_${ENGINE}_${buildKind}.XXXXXXXX") || exit 1
+runArtifactsName=${runArtifactsDir##*/}
 ln -sfn "$runArtifactsName" "${artifactsDir}/latest"
 
 runLog="${runArtifactsDir}/run.log"
@@ -801,7 +834,9 @@ if [[ ! -f "$recipeFile" ]]; then
    echo "ERROR: OpenFOAM docker recipe not found: $recipeFile" >&2
    exit 1
 fi
-buildContextDir=$(dirname "$(readlink -f "$recipeFile")")
+# Keep the original recipe identity when --targetFrom renders a temporary file.
+originalRecipePath=$(readlink -f -- "$recipeFile") || exit 1
+buildContextDir=$(dirname -- "$originalRecipePath")
 echo "OpenFOAM docker recipe: $recipeFile"
 echo "Container build context: $buildContextDir"
 
@@ -972,46 +1007,136 @@ echo "✓ Step $testNum PASS"
 echo
 
 # =============================================================================
-# Step 3: Read the values used to construct the image name
+# Step 3: Resolve global recipe arguments and check the OpenFOAM identity
 # =============================================================================
-# Start with Dockerfile ARG defaults, then apply matching command-line build-arg
-# overrides. The final values form the repository and tag used by this script.
 ((++testNum))
 echo "$thisScript: -----------------------------------------"
-echo "Step $testNum - Setting the variables for defining names"
-OF_FORK=$(grep '^ARG OF_FORK=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-OF_VERSION=$(grep '^ARG OF_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-GCC_VERSION=$(grep '^ARG GCC_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-WM_LABEL_SIZE=$(grep '^ARG WM_LABEL_SIZE=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-WM_PRECISION_OPTION=$(grep '^ARG WM_PRECISION_OPTION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-WM_COMPILE_OPTION=$(grep '^ARG WM_COMPILE_OPTION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-OS_VERSION=$(grep '^ARG BASE_IMAGE_OS_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
-MPICH_VERSION=$(grep '^ARG BASE_IMAGE_MPICH_VERSION=' "$recipeFile" 2>/dev/null | cut -d'"' -f2)
+echo "Step $testNum - Resolving recipe arguments"
 
-# Apply command-line overrides that affect the generated image reference.
-# The last repeated --build-arg value wins.
-OF_FORK="${buildArgValues[OF_FORK]:-$OF_FORK}"
-OF_VERSION="${buildArgValues[OF_VERSION]:-$OF_VERSION}"
-WM_LABEL_SIZE="${buildArgValues[WM_LABEL_SIZE]:-$WM_LABEL_SIZE}"
-WM_PRECISION_OPTION="${buildArgValues[WM_PRECISION_OPTION]:-$WM_PRECISION_OPTION}"
-WM_COMPILE_OPTION="${buildArgValues[WM_COMPILE_OPTION]:-$WM_COMPILE_OPTION}"
-OS_VERSION="${buildArgValues[BASE_IMAGE_OS_VERSION]:-$OS_VERSION}"
-MPICH_VERSION="${buildArgValues[BASE_IMAGE_MPICH_VERSION]:-$MPICH_VERSION}"
+# Expand only ${NAME} references to already resolved global ARG values.
+# Write the result to stdout; reject unknown names and unsupported expressions
+# without evaluating shell code or expanding any text supplied as an override.
+expand_recipe_value() {
+   local remaining=$1 result='' name
+   local -n recipeValues=$3
+   local referencePattern='^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$'
+   while [[ $remaining == *'$'* ]]; do
+      result+=${remaining%%\$*}
+      remaining='$'${remaining#*\$}
+      if [[ ! $remaining =~ $referencePattern ]]; then
+         printf 'ERROR: Unsupported recipe substitution in %s: %s\n' "$2" "$1" >&2
+         return 1
+      fi
+      name=${BASH_REMATCH[1]}
+      remaining=${BASH_REMATCH[2]}
+      if [[ ! -v 'recipeValues[$name]' ]]; then
+         printf 'ERROR: %s refers to an unresolved global ARG: %s\n' "$2" "$name" >&2
+         return 1
+      fi
+      result+=${recipeValues[$name]}
+   done
+   printf '%s' "$result$remaining"
+}
 
-echo "OF_FORK: '$OF_FORK'"
-echo "OF_VERSION: '$OF_VERSION'"
-echo "GCC_VERSION: '$GCC_VERSION'"
-echo "WM_LABEL_SIZE: '$WM_LABEL_SIZE'"
-echo "WM_PRECISION_OPTION: '$WM_PRECISION_OPTION'"
-echo "WM_COMPILE_OPTION: '$WM_COMPILE_OPTION'"
-echo "OS_VERSION: '$OS_VERSION'"
-echo "MPICH_VERSION: '$MPICH_VERSION'"
+# Read one single-line recipe value: double-quoted or an unquoted token.
+# Reject Dockerfile syntax outside this contract rather than guess its meaning.
+read_recipe_value() {
+   local value=$1
+   local quotedPattern='^"([^"\\]*)"[[:space:]]*$'
+   local tokenPattern='^([^[:space:]"\\]+)[[:space:]]*$'
+   if [[ $value =~ $quotedPattern ]]; then
+      value=${BASH_REMATCH[1]}
+   elif [[ $value =~ $tokenPattern && $value != *"'"* ]]; then
+      value=${BASH_REMATCH[1]}
+   else
+      printf 'ERROR: Unsupported recipe value for %s: %s\n' "$2" "$value" >&2
+      return 1
+   fi
+   expand_recipe_value "$value" "$2" "${3:-effectiveRecipeArgs}"
+}
 
-if [[ -z "$OF_FORK" || -z "$OF_VERSION" || -z "$GCC_VERSION" || \
-      -z "$WM_LABEL_SIZE" || -z "$WM_PRECISION_OPTION" || -z "$WM_COMPILE_OPTION" || \
-      -z "$OS_VERSION" || -z "$MPICH_VERSION" ]]; then
-   echo "✖ Step $testNum FAIL: Failed to extract required variables from docker recipe"
-   ((totalFailed++))
+# Resolve global arguments in declaration order. Use separate maps so an
+# override of a dependency changes the effective value but not the default.
+# Stop before stage-local ARGs, and keep the first occurrence of each name.
+declare -a globalRecipeArgNames=()
+declare -A seenGlobalRecipeArgs=() defaultRecipeArgs=() unresolvedRecipeDefaults=()
+declare -A effectiveRecipeArgs=()
+globalArgPattern='^[[:space:]]*[Aa][Rr][Gg][[:space:]]+([A-Za-z_][A-Za-z0-9_]*)(=(.*))?$'
+while IFS= read -r recipeLine || [[ -n $recipeLine ]]; do
+   recipeLine=${recipeLine%$'\r'}
+   if [[ $recipeLine =~ ^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]] ]]; then
+      break
+   fi
+   if [[ $recipeLine =~ $globalArgPattern ]]; then
+      argumentName=${BASH_REMATCH[1]}
+      defaultAssignment=${BASH_REMATCH[2]}
+      defaultValue=${BASH_REMATCH[3]}
+      if [[ ! -v 'seenGlobalRecipeArgs[$argumentName]' ]]; then
+         globalRecipeArgNames+=("$argumentName")
+         seenGlobalRecipeArgs[$argumentName]=1
+      fi
+
+      # Resolve the unmodified default for reporting only. A CLI override may
+      # still make the effective value resolvable if this default is unsupported.
+      unset 'unresolvedRecipeDefaults[$argumentName]'
+      if [[ -n $defaultAssignment ]]; then
+         if [[ -z $defaultValue ]]; then
+            defaultRecipeArgs[$argumentName]=''
+         elif resolvedDefault=$(read_recipe_value "$defaultValue" "ARG $argumentName" defaultRecipeArgs 2>/dev/null); then
+            defaultRecipeArgs[$argumentName]=$resolvedDefault
+         else
+            unset 'defaultRecipeArgs[$argumentName]'
+            unresolvedRecipeDefaults[$argumentName]=1
+         fi
+      else
+         unset 'defaultRecipeArgs[$argumentName]'
+      fi
+
+      if [[ -v 'buildArgValues[$argumentName]' ]]; then
+         effectiveRecipeArgs[$argumentName]=${buildArgValues[$argumentName]}
+      elif [[ -n $defaultAssignment ]]; then
+         if [[ -n $defaultValue ]]; then
+            effectiveRecipeArgs[$argumentName]=$(read_recipe_value "$defaultValue" "ARG $argumentName") || exit 1
+         else
+            effectiveRecipeArgs[$argumentName]=''
+         fi
+      else
+         unset 'effectiveRecipeArgs[$argumentName]'
+      fi
+   fi
+done < "$recipeFile"
+
+# Report each global declaration in recipe order, without executing its value.
+# Defaults are resolved without overrides; show unset and empty distinctly.
+# An unsupported default masked by an override is reported, not executed.
+print_recipe_arguments() {
+   local argumentName defaultDisplay resolvedDisplay overridable
+   printf '%s\n' "$1"
+   for argumentName in "${globalRecipeArgNames[@]}"; do
+      defaultDisplay='<unset>'
+      resolvedDisplay='<unset>'
+      overridable=no
+      if [[ -v 'unresolvedRecipeDefaults[$argumentName]' ]]; then
+         defaultDisplay='<unresolved>'
+      elif [[ -v 'defaultRecipeArgs[$argumentName]' ]]; then
+         printf -v defaultDisplay '%q' "${defaultRecipeArgs[$argumentName]}"
+      fi
+      if [[ -v 'effectiveRecipeArgs[$argumentName]' ]]; then
+         printf -v resolvedDisplay '%q' "${effectiveRecipeArgs[$argumentName]}"
+      fi
+      if [[ -v 'supportedBuildArgs[$argumentName]' ]]; then
+         overridable=yes
+      fi
+      printf '  %s: default=%s resolved=%s user-overridable=%s\n' \
+         "$argumentName" "$defaultDisplay" "$resolvedDisplay" "$overridable"
+   done
+}
+
+# The validation configuration still controls the expected OpenFOAM identity.
+OF_FORK=${effectiveRecipeArgs[OF_FORK]:-}
+OF_VERSION=${effectiveRecipeArgs[OF_VERSION]:-}
+if [[ -z $OF_FORK || -z $OF_VERSION ]]; then
+   echo 'ERROR: The selected recipe must resolve both OF_FORK and OF_VERSION.' >&2
    exit 1
 fi
 if [[ "$OF_FORK" != "$OPENFOAM_FORK" ]]; then
@@ -1027,6 +1152,7 @@ if [[ "$OF_VERSION" != "$OPENFOAM_VERSION" ]]; then
    ((totalFailed++)); exit 1
 fi
 echo "✓ Step $testNum PASS: Recipe identity matches OPENFOAM_FORK='$OPENFOAM_FORK' and OPENFOAM_VERSION='$OPENFOAM_VERSION'"
+print_recipe_arguments "Global recipe arguments resolved for this build:"
 echo
 
 # =============================================================================
@@ -1116,7 +1242,53 @@ echo
 # temporary Dockerfiles (-f "$recipeFile") and combined output remain in $recipeDir.
 ((++testNum))
 imageName="${OF_FORK}"
-imageTag="${OF_VERSION}-gcc${GCC_VERSION}${WM_PRECISION_OPTION}Int${WM_LABEL_SIZE}${WM_COMPILE_OPTION}-mpich${MPICH_VERSION}-ubuntu${OS_VERSION}"
+# Use the recipe version label verbatim after resolving its global references.
+# Partial builds still use this base tag, even if their image has no final label.
+versionLabelFound=false
+labelKeyPattern='(^|[[:space:]])org\.opencontainers\.image\.version([[:space:]]|=|$)'
+versionLabelPattern='^[[:space:]]*[Ll][Aa][Bb][Ee][Ll][[:space:]]+org\.opencontainers\.image\.version=(.*)$'
+labelInstruction=false
+recipeContinuation=false
+while IFS= read -r recipeLine || [[ -n $recipeLine ]]; do
+   recipeLine=${recipeLine%$'\r'}
+   if [[ $recipeLine =~ ^[[:space:]]*# || $recipeLine =~ ^[[:space:]]*$ ]]; then
+      continue
+   fi
+   if [[ $recipeContinuation == false && $recipeLine =~ ^[[:space:]]*[Ll][Aa][Bb][Ee][Ll][[:space:]] ]]; then
+      labelInstruction=true
+   elif [[ $recipeContinuation == false ]]; then
+      labelInstruction=false
+   fi
+   if [[ $labelInstruction == true && $recipeLine =~ $labelKeyPattern ]]; then
+      if [[ $versionLabelFound == true || $recipeContinuation == true || ! $recipeLine =~ $versionLabelPattern ]]; then
+         echo 'ERROR: The recipe must define the OCI version label once as a standalone LABEL instruction.' >&2
+         exit 1
+      fi
+      versionLabelFound=true
+      imageTag=$(read_recipe_value "${BASH_REMATCH[1]}" 'org.opencontainers.image.version') || exit 1
+   fi
+   if [[ $recipeLine == *\\ ]]; then
+      recipeContinuation=true
+   else
+      recipeContinuation=false
+   fi
+done < "$recipeFile"
+
+# Use an unmistakable generated tag only when no recipe version label exists.
+if [[ $versionLabelFound == false ]]; then
+   tagTimestamp=$(date -u '+%Y%m%dT%H%M%SZ') || exit 1
+   imageTag="${OF_VERSION}-default-${tagTimestamp}-$$"
+   echo "Recipe has no OCI version label; generated base tag: $imageTag"
+else
+   echo "Recipe OCI version label resolved to base tag: $imageTag"
+fi
+
+# A missing or malformed value must not become valid by adding a stage suffix.
+imageTagPattern='^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$'
+if [[ ! $imageTag =~ $imageTagPattern ]]; then
+   printf 'ERROR: Invalid container image tag: %s\n' "$imageTag" >&2
+   exit 1
+fi
 buildOptions=()
 if [[ "$noCache" == true ]]; then
    # Docker and Podman both accept --no-cache for build-layer cache bypass.
@@ -1129,22 +1301,22 @@ fi
 if [[ -n "$stageFrom" ]]; then
    imageTag="${imageTag}-from-${stageFrom}"
 fi
-imageFull="${imageName}:${imageTag}"
-expectedImagePrefix="${OPENFOAM_FORK}:${OPENFOAM_VERSION}"
-if [[ "$imageFull" != "${expectedImagePrefix}"* ]]; then
-   echo "✖ Step $testNum FAIL: Generated image name does not match the configured OpenFOAM identity"
-   echo "  Generated image: $imageFull"
-   echo "  Required prefix: $expectedImagePrefix"
-   ((totalFailed++)); exit 1
+# Check the complete tag after adding any partial-build suffixes.
+if [[ ! $imageTag =~ $imageTagPattern ]]; then
+   printf 'ERROR: Invalid container image tag: %s\n' "$imageTag" >&2
+   exit 1
 fi
-echo "✓ Step $testNum: Generated image name starts with '$expectedImagePrefix'"
+imageFull="${imageName}:${imageTag}"
+echo "Step $testNum: Generated image name: $imageFull"
 logFileBuild="$buildLog"
 if [[ "$ENGINE" == "docker" ]]; then
    buildOptions+=(--progress=plain)
 else
    buildOptions+=(--format=docker)
 fi
-buildOptions+=(--ulimit nofile=16384:16384)
+# The engine returns the ID of this invocation, not whatever currently owns -t.
+builtImageIdFile="$runArtifactsDir/built-image-id.txt"
+buildOptions+=(--iidfile "$builtImageIdFile" --ulimit nofile=16384:16384)
 if [[ ${#buildArgs[@]} -gt 0 ]]; then
    buildOptions+=("${buildArgs[@]}")
 fi
@@ -1575,6 +1747,48 @@ echo "Build log: $buildLog"
 echo "Build scan log: $buildScanLog"
 echo "Complete run log: $runLog"
 if [[ $totalFailed -eq 0 ]]; then
+   # Publish a six-line data record: reference, full image ID, engine, original
+   # recipe path, build kind, and naming mode. Compare the tag to the engine's
+   # per-build ID before publishing so a reassigned tag is not recorded.
+   builtImageId=$(cat -- "$builtImageIdFile") || exit 1
+   localBuildRef=$imageFull
+   if [[ $ENGINE == podman ]]; then
+      localBuildRef="localhost/$imageFull"
+   fi
+   currentImageId=$("$ENGINE" image inspect --format '{{.Id}}' "$localBuildRef") || exit 1
+   if [[ ! ${builtImageId#sha256:} =~ ^[a-f0-9]{64}$ || ${currentImageId#sha256:} != "${builtImageId#sha256:}" ]]; then
+      printf 'ERROR: Image tag no longer identifies this build: %s\n' "$imageFull" >&2
+      exit 1
+   fi
+   if [[ $versionLabelFound == true ]]; then
+      recordNaming=label
+   else
+      recordNaming=default
+   fi
+   if [[ $originalRecipePath == *$'\n'* || $originalRecipePath == *$'\r'* ]]; then
+      echo 'ERROR: Recipe path cannot be represented in the image result.' >&2
+      exit 1
+   fi
+   recordPath="$runArtifactsDir/image-ref.txt"
+   recordTemp=$(mktemp -- "$recordPath.tmp.XXXXXXXX") || exit 1
+   if ! printf '%s\n' "$imageFull" "${builtImageId#sha256:}" "$ENGINE" \
+      "$originalRecipePath" "$buildKind" "$recordNaming" > "$recordTemp" ||
+      ! mv -T -- "$recordTemp" "$recordPath"; then
+      rm -f -- "$recordTemp"
+      exit 1
+   fi
+   echo "Image result: $recordPath"
+
+   # Publish the caller copy atomically without overwriting an existing file.
+   if [[ -n $imageRefFile ]]; then
+      imageRefTemp=$(mktemp -- "${imageRefFile}.tmp.XXXXXXXX") || exit 1
+      if ! cp -- "$recordPath" "$imageRefTemp" ||
+         ! mv -nT -- "$imageRefTemp" "$imageRefFile" || [[ -e $imageRefTemp ]]; then
+         rm -f -- "$imageRefTemp"
+         printf 'ERROR: Could not publish image reference: %s\n' "$imageRefFile" >&2
+         exit 1
+      fi
+   fi
    echo "✓ ALL STEPS PASSED! Image '$imageFull' was built successfully."
    exit 0
 else

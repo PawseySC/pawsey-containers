@@ -13,6 +13,7 @@ ARG OF_FORK="openfoam-org"
 ARG OF_VERSION="10"
 # GCC version fixed for this recipe and used for package installation, compiler selection, validation and image naming
 # GCC 13 is the default compiler for Ubuntu 24.04 and is used explicitly to make the selected compiler family reproducible.
+# USER_BUILD_ARG
 ARG GCC_VERSION="13"
 
 # 0.2 OpenFOAM compilation settings supported as user build-argument overrides
@@ -60,8 +61,7 @@ FROM $BASE_IMAGE_FULL AS basic_stage
  &&  apt-get -y --no-install-recommends install \
             vim time \
             cron gosu \
-            bc curl wget \
-            git \
+            bc curl wget git \
 # cleaning at the end:
  && apt-get clean all \
  && rm -r /var/lib/apt/lists/*
@@ -69,6 +69,7 @@ FROM $BASE_IMAGE_FULL AS basic_stage
 ### Use the following block anywhere in the script during developing whenever the tools are needed
 ##RUN DEBIAN_FRONTEND=noninteractive apt-get update -qq \
 ## &&  apt-get -y --no-install-recommends install \
+##            git \ #For git pulling capabilities
 ##            devscripts \ #For installing the checkbashisms tool
 ### cleaning at the end:
 ## && apt-get clean all \

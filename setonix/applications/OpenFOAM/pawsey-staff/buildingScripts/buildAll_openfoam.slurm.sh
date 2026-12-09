@@ -68,9 +68,14 @@
 #
 # Per-invocation recipe selection
 # -------------------------------
-# By default, the script processes the recipeDirectories array below. Use
-# --only-directories with a comma-separated list to replace that selection for one
-# submission while preserving the supplied order.
+# By default, only buildMatrix is processed. Optional variant configurations
+# in additionalBuildMatrix are appended only with --include-additional-builds.
+# --only-directories filters all selected rows without deduplicating them.
+# --build-entry instead supplies explicit rows and cannot be combined with the
+# additional matrix or directory filter.
+# Overrides apply in order: recipe defaults, buildArguments, command-line
+# --build-arg, then row overrides. Builders validate recipe-specific eligibility.
+# Result files and status entries belong to individual rows, not directories.
 #
 # Failure model
 # -------------
@@ -94,10 +99,14 @@ set -euo pipefail
 # for each submission and cannot be enabled implicitly through the environment.
 workflow="full"
 workflowSpecified=false
+sourceImageRefFile=""
 testsOnly=false
 
-# Empty means the configured recipeDirectories array remains authoritative.
+# Keep command-line selection and shared overrides separate from configured rows.
 onlyDirectoriesInput=""
+commandLineEntries=()
+commandLineBuildArguments=()
+includeAdditionalBuilds=false
 
 # Building and testing settings are intentionally separate. This permits, for
 # example, creating a SIF with one Singularity release and validating it with
@@ -115,6 +124,9 @@ Usage:
   $(basename "$0") [options]
 
 Recipe and mode options:
+  --image-ref-file PATH
+      In singularity-only mode for one recipe, read an existing build result.
+
   --workflow <mode>
       Select the participating image types. Default: full
 
@@ -137,10 +149,19 @@ Recipe and mode options:
       --workflow singularity-only.
 
   --only-directories <list>
-      Replace recipeDirectories for this invocation with a comma-separated list.
-      Each entry must be openfoam/<version> or openfoam-org/<version> and is
-      resolved relative to the pawsey-staff directory. Surrounding whitespace is
-      ignored and the supplied order is preserved.
+        Filter selected matrix rows by directory, retaining all matching entries
+        in order. Additional rows are included only when explicitly enabled.
+  --include-additional-builds
+        Append additionalBuildMatrix after buildMatrix before directory filtering.
+        Incompatible with --build-entry; may be specified only once.
+  --build-entry 'RECIPE|NAME=VALUE|...'
+      Replace the configured matrix with the supplied rows. Repeat for multiple
+      rows. Do not combine with --only-directories. Quote the whole row; pipe
+      characters are reserved as field separators.
+  --build-arg NAME=VALUE
+      Apply an override to every selected row. Repeat as needed. Command-line
+      values override buildArguments; row values override both. A value may be empty.
+      Overrides are not supported with --tests-only or an explicit --image-ref-file.
 
 Building option:
   --building-singularity-module <module>
@@ -167,7 +188,14 @@ General:
   --help, -h
       Show this help message and exit.
 
+Exit status: 0 if all selected synchronous stages succeed; 1 on error.
+
 Examples:
+  $(basename "$0") --workflow full \
+      --build-entry 'openfoam/v2606' \
+      --build-entry 'openfoam/v2606|OF_DEVELOPMENT_BRANCH_TAG=DEV'
+    $(basename "$0") --only-directories openfoam/v2606 --include-additional-builds
+
   sbatch --partition=podman --nodelist=setonix-podman02 $(basename "$0") \
       --only-directories openfoam/v2412,openfoam-org/12 \
       --building-singularity-module singularity/4.3.5-mpi \
@@ -186,6 +214,14 @@ USAGE
 # misspelled modes cannot silently trigger a full build.
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --image-ref-file)
+           if [[ $# -lt 2 || -z $2 || $2 == -* || -n $sourceImageRefFile ]]; then
+              echo 'ERROR: Specify --image-ref-file PATH once.' >&2
+              exit 1
+           fi
+           sourceImageRefFile=$2
+           shift 2
+           ;;
         --workflow)
             [[ $# -ge 2 && -n "$2" ]] || {
                 echo "ERROR: --workflow requires full, container-only, or singularity-only." >&2
@@ -206,6 +242,26 @@ while [[ $# -gt 0 ]]; do
             }
             testsOnly=true
             shift
+            ;;
+        --include-additional-builds)
+            if [[ $includeAdditionalBuilds == true ]]; then
+                echo 'ERROR: --include-additional-builds may be specified only once.' >&2
+                exit 1
+            fi
+            includeAdditionalBuilds=true
+            shift
+            ;;
+        --build-entry|--build-arg)
+            if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
+                printf 'ERROR: %s requires a value.\n' "$1" >&2
+                exit 1
+            fi
+            if [[ $1 == --build-entry ]]; then
+                commandLineEntries+=("$2")
+            else
+                commandLineBuildArguments+=("$2")
+            fi
+            shift 2
             ;;
         --only-directories)
             [[ $# -ge 2 && -n "$2" ]] || {
@@ -325,18 +381,17 @@ engineToUse="podman"
 # Setonix compile-tool and tutorial jobs are submitted asynchronously to this
 # partition by the two test launchers.
 
-# Optional NAME=VALUE overrides passed to both builders as repeated --build-arg
-# options. Leave all entries commented to use each recipe's configured defaults.
+# Optional shared NAME=VALUE overrides. Every selected recipe must permit its
+# effective overrides. Keep recipe-specific settings in the individual rows.
 buildArguments=(
     # "BASE_IMAGE_MPICH_VERSION=3.4.3"
     # "WM_LABEL_SIZE=64"
     # "TP_COMPILE_TASKS=8"
 )
 
-# This indexed array defines the persistent default recipe selection. Entries
-# are paths relative to the pawsey-staff directory. For temporary selections,
-# prefer --only-directories instead of editing this file.
-recipeDirectories=(
+# Default build matrix: one normal configuration per recipe. These entries
+# are the only ones selected unless optional builds are explicitly requested.
+buildMatrix=(
     "openfoam/v2606"
     "openfoam/v2412"
     "openfoam/v2406"
@@ -348,59 +403,91 @@ recipeDirectories=(
     "openfoam-org/10"
 )
 
-# Parse and validate a comma-separated command-line override. Each entry is
-# interpreted relative to the pawsey-staff directory and is restricted to one
-# version directory below either supported OpenFOAM fork. This prevents absolute
-# paths and parent-directory traversal from entering path joins.
-applyOnlyDirectoriesOverride() {
-    local input="$1"
-    local rawDirectory=""
-    local recipeDirectory=""
-    local -a requestedDirectories=()
-    local -A seenDirectories=()
+# Optional build configurations. Keep them permanently defined but inactive
+# during normal runs. --include-additional-builds appends these rows in order.
+additionalBuildMatrix=(
+    "openfoam/v2606|OF_DEVELOPMENT_BRANCH_TAG=|OF_DEVELOPMENT_COMMIT="
+    "openfoam/v2606|WM_LABEL_SIZE=64"
+    "openfoam/v2606|OF_DEVELOPMENT_COMMIT="
+)
 
-    # Reject leading, trailing, and adjacent separators explicitly. Bash array
-    # parsing can otherwise discard a trailing empty field.
-    [[ "$input" != ,* && "$input" != *, && "$input" != *,,* ]] || {
-        echo "ERROR: --only-directories contains an empty directory entry." >&2
-        return 1
-    }
-
-    IFS=',' read -r -a requestedDirectories <<< "$input"
-    recipeDirectories=()
-
-    for rawDirectory in "${requestedDirectories[@]}"; do
-        # Remove leading and trailing shell whitespace around each list item.
-        recipeDirectory="${rawDirectory#"${rawDirectory%%[!$' \t\r\n']*}"}"
-        recipeDirectory="${recipeDirectory%"${recipeDirectory##*[!$' \t\r\n']}"}"
-
-        [[ -n "$recipeDirectory" ]] || {
-            echo "ERROR: --only-directories contains an empty directory entry." >&2
-            return 1
-        }
-        [[ "$recipeDirectory" =~ ^(openfoam|openfoam-org)/[^/,[:space:]]+$ ]] || {
-            echo "ERROR: Invalid recipe directory in --only-directories: $recipeDirectory" >&2
-            echo "ERROR: Expected openfoam/<version> or openfoam-org/<version>." >&2
-            return 1
-        }
-        [[ -z "${seenDirectories[$recipeDirectory]+x}" ]] || {
-            echo "ERROR: Duplicate recipe directory in --only-directories: $recipeDirectory" >&2
-            return 1
-        }
-
-        seenDirectories["$recipeDirectory"]=1
-        recipeDirectories+=("$recipeDirectory")
-    done
-
-    (( ${#recipeDirectories[@]} > 0 )) || {
-        echo "ERROR: --only-directories did not provide any recipe directories." >&2
-        return 1
-    }
+# Validate a path component before it can enter any repository path join.
+validRecipeDirectory() {
+    [[ $1 =~ ^(openfoam|openfoam-org)/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
 
-# Apply the per-invocation override after defining the complete default array.
-if [[ -n "$onlyDirectoriesInput" ]]; then
-    applyOnlyDirectoriesOverride "$onlyDirectoriesInput" || exit 1
+# Filter selectedEntries by its first field. Check every
+# requested directory was found; do not deduplicate or reorder configured rows.
+applyOnlyDirectoriesFilter() {
+    local input=$1 rawDirectory directory row
+    local -a requested=()
+    local -A requestedSet=() matched=()
+    if [[ $input == ,* || $input == *, || $input == *,,* || $input == *$'\n'* ]]; then
+        echo 'ERROR: Invalid comma-separated --only-directories list.' >&2
+        return 1
+    fi
+    IFS=',' read -r -a requested <<< "$input"
+    for rawDirectory in "${requested[@]}"; do
+        directory="${rawDirectory#"${rawDirectory%%[![:space:]]*}"}"
+        directory="${directory%"${directory##*[![:space:]]}"}"
+        if ! validRecipeDirectory "$directory" || [[ -v 'requestedSet[$directory]' ]]; then
+            printf 'ERROR: Invalid or duplicate --only-directories value: %s\n' "$directory" >&2
+            return 1
+        fi
+        requestedSet[$directory]=1
+    done
+    local -a candidateRows=("${selectedEntries[@]}")
+    selectedEntries=()
+    for row in "${candidateRows[@]}"; do
+        directory=${row%%|*}
+        if [[ -n $directory && -v 'requestedSet[$directory]' ]]; then
+            selectedEntries+=("$row")
+            matched[$directory]=1
+        fi
+    done
+    for directory in "${!requestedSet[@]}"; do
+        if [[ ! -v 'matched[$directory]' ]]; then
+            printf 'ERROR: No selected matrix row matches %s. Use --build-entry to add it.\n' "$directory" >&2
+            return 1
+        fi
+    done
+}
+
+# Select a single source of rows before initializing Podman or starting builds.
+selectedEntries=("${buildMatrix[@]}")
+selectionSource='configured buildMatrix'
+if (( ${#commandLineEntries[@]} > 0 )); then
+    if [[ -n $onlyDirectoriesInput || $includeAdditionalBuilds == true ]]; then
+        echo 'ERROR: --build-entry cannot be combined with --only-directories or --include-additional-builds.' >&2
+        exit 1
+    fi
+    selectedEntries=("${commandLineEntries[@]}")
+    selectionSource='--build-entry'
+else
+    if [[ $includeAdditionalBuilds == true ]]; then
+        selectedEntries+=("${additionalBuildMatrix[@]}")
+        selectionSource='buildMatrix + additionalBuildMatrix'
+    fi
+    if [[ -n $onlyDirectoriesInput ]]; then
+        applyOnlyDirectoriesFilter "$onlyDirectoriesInput" || exit 1
+        selectionSource="${selectionSource} filtered by --only-directories"
+    fi
+fi
+if (( ${#selectedEntries[@]} == 0 )); then
+    echo 'ERROR: No build entries selected.' >&2
+    exit 1
+fi
+
+# An explicitly selected source record belongs to one conversion only.
+if [[ -n $sourceImageRefFile ]]; then
+    if [[ $workflow != singularity-only || $testsOnly == true || ${#selectedEntries[@]} -ne 1 ]]; then
+        echo 'ERROR: --image-ref-file requires singularity-only mode with one build entry and no --tests-only.' >&2
+        exit 1
+    fi
+    if [[ ! -f $sourceImageRefFile || ! -r $sourceImageRefFile ]]; then
+        printf 'ERROR: Cannot read image reference file: %s\n' "$sourceImageRefFile" >&2
+        exit 1
+    fi
 fi
 
 # =============================================================================
@@ -486,12 +573,62 @@ if [[ "$requiresPodman" == true ]]; then
     }
 fi
 
-# Convert each configured NAME=VALUE entry into the repeated option format
-# accepted by both image builders.
-buildArgumentOptions=()
-for argument in "${buildArguments[@]}"; do
-    buildArgumentOptions+=(--build-arg "$argument")
-done
+# Validate NAME=VALUE syntax without reinterpreting values as shell commands.
+validBuildArgument() {
+    [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*= && $1 != *$'\n'* && $1 != *$'\r'* ]]
+}
+
+# Resolve one row in the agreed order. Preserve explicit NAME= and stable
+# argument order; emit one --build-arg pair per name into buildArgumentOptions.
+prepareBuildEntry() {
+    local row=$1 argument name
+    local -a fields=() names=()
+    local -A rowNames=() assignments=()
+    if [[ -z $row || $row == *'|' || $row == *'||'* || $row == *$'\n'* || $row == *$'\r'* ]]; then
+        echo 'ERROR: Build entry has an empty field or a line break.' >&2
+        return 1
+    fi
+    IFS='|' read -r -a fields <<< "$row"
+    recipeDirectory=${fields[0]}
+    if ! validRecipeDirectory "$recipeDirectory"; then
+        printf 'ERROR: Invalid recipe directory: %s\n' "$recipeDirectory" >&2
+        return 1
+    fi
+    for argument in "${fields[@]:1}"; do
+        if ! validBuildArgument "$argument"; then
+            printf 'ERROR: Expected a row override in NAME=VALUE form: %s\n' "$argument" >&2
+            return 1
+        fi
+        name=${argument%%=*}
+        if [[ -v 'rowNames[$name]' ]]; then
+            printf 'ERROR: Duplicate build argument in row: %s\n' "$name" >&2
+            return 1
+        fi
+        rowNames[$name]=1
+    done
+    for argument in "${buildArguments[@]}" "${commandLineBuildArguments[@]}" "${fields[@]:1}"; do
+        if ! validBuildArgument "$argument"; then
+            printf 'ERROR: Expected a shared override in NAME=VALUE form: %s\n' "$argument" >&2
+            return 1
+        fi
+        name=${argument%%=*}
+        if [[ ! -v 'assignments[$name]' ]]; then
+            names+=("$name")
+        fi
+        assignments[$name]=$argument
+    done
+    buildArgumentOptions=()
+    for name in "${names[@]}"; do
+        buildArgumentOptions+=(--build-arg "${assignments[$name]}")
+    done
+
+    # Existing-image paths cannot safely identify variants from these overrides:
+    # tests-only uses legacy naming/latest, and an explicit record fixes the source.
+    if (( ${#buildArgumentOptions[@]} > 0 )) && [[ $testsOnly == true || -n $sourceImageRefFile ]]; then
+        echo 'ERROR: Build overrides require a build or recipe-based conversion, not --tests-only or --image-ref-file.' >&2
+        return 1
+    fi
+}
 
 # Display both control axes and the effective stage matrix before processing.
 echo "============================================================"
@@ -507,20 +644,37 @@ echo "Building Singularity module: $([[ "$buildSingularity" == true ]] && echo "
 echo "Testing Singularity module: $([[ "$testSingularity" == true ]] && echo "$testingSingularityModule" || echo "not used")"
 echo "Testing partition: $([[ "$submitFunctionalTests" == true ]] && echo "$testingPartition" || echo "not used")"
 echo "Testing reservation: $([[ "$submitFunctionalTests" == true ]] && echo "${testingReservation:-none}" || echo "not used")"
-if [[ -n "$onlyDirectoriesInput" ]]; then
-    echo "Recipe selection: --only-directories override"
-else
-    echo "Recipe selection: configured recipeDirectories array"
-fi
-printf 'Selected recipes:'
-printf ' %s' "${recipeDirectories[@]}"
+# Show the complete ordered execution plan before attempting any build. Use the
+# same argument-merging function as the execution loop so the displayed overrides
+# reflect recipe defaults, shared overrides, CLI overrides and entry overrides.
+# Invalid rows are reported here but remain isolated failures in the main loop.
+printf 'Build selection: %s\n' "$selectionSource"
+printf 'Planned build entries: %d\n' "${#selectedEntries[@]}"
+for planIndex in "${!selectedEntries[@]}"; do
+    planEntry=${selectedEntries[$planIndex]}
+    printf '\n  [%d/%d] %s\n' \
+        "$((planIndex + 1))" "${#selectedEntries[@]}" "$planEntry"
+    if prepareBuildEntry "$planEntry"; then
+        printf '    Recipe: %s\n' "$recipeDirectory"
+        if (( ${#buildArgumentOptions[@]} == 0 )); then
+            echo '    Build arguments: recipe defaults (no overrides)'
+        else
+            echo '    Effective build-argument overrides:'
+            for ((planArgIndex = 0; planArgIndex < ${#buildArgumentOptions[@]}; planArgIndex += 2)); do
+                printf '      %s\n' "${buildArgumentOptions[planArgIndex + 1]}"
+            done
+        fi
+    else
+        echo '    INVALID: this entry will be reported as failed; later entries will still run.'
+    fi
+done
 printf '\n'
 echo "============================================================"
 
 # =============================================================================
-# Per-recipe status tracking
+# Per-entry status tracking
 # =============================================================================
-# Successful and failed recipes are retained separately for the final summary.
+# Successful and failed build entries are retained separately for the final summary.
 successfulRecipes=()
 failedRecipes=()
 declare -A failedStages=()
@@ -738,22 +892,29 @@ fi
 # Resolve each logical recipe selection below the Pawsey-specific tree. The
 # version directory supplies the build and validation configuration and links
 # to the authoritative image-definition files in the top-level fork tree.
-for recipeDirectory in "${recipeDirectories[@]}"; do
+for entryIndex in "${!selectedEntries[@]}"; do
+    entry=${selectedEntries[$entryIndex]}
+    entryLabel="entry $((entryIndex + 1)): $entry"
+    if ! prepareBuildEntry "$entry"; then
+        recordFailure "$entryLabel" "build-entry validation" 1
+        continue
+    fi
     recipePath="${pawseyStaffRoot}/${recipeDirectory}"
     podmanImage=""
+    imageRefFile="$sourceImageRefFile"
     singularityImage=""
     recipeStageResults=()
 
     echo
     echo "================================================================"
-    echo "Processing OpenFOAM recipe: $recipeDirectory"
+    echo "Processing OpenFOAM build $entryLabel"
     echo "Recipe path: $recipePath"
     echo "Workflow scope: $workflow"
     echo "Tests-only modifier: $testsOnly"
     echo "================================================================"
 
     if [[ ! -d "$recipePath" ]]; then
-        recordFailure "$recipeDirectory" "recipe-directory validation" 1
+        recordFailure "$entryLabel" "recipe-directory validation" 1
         continue
     fi
 
@@ -764,7 +925,7 @@ for recipeDirectory in "${recipeDirectories[@]}"; do
         echo "Podman is required by the effective stage matrix."
         if ! prepareNode; then
             status=1
-            recordFailure "$recipeDirectory" "Podman-node preparation" "$status"
+            recordFailure "$entryLabel" "Podman-node preparation" "$status"
             continue
         fi
     else
@@ -776,17 +937,41 @@ for recipeDirectory in "${recipeDirectories[@]}"; do
     echo "Build-stage selection and execution"
 
     if [[ "$buildContainer" == true ]]; then
-        if ! "$containerBuilder" --engine "$engineToUse" --recipe-dir "$recipePath"             "${buildArgumentOptions[@]}"; then
-            status=1; recordFailure "$recipeDirectory" "Podman image build" "$status"; continue
+        # Keep a private per-build record. Never use a shared latest pointer or
+        # reconstruct a tag that can contain a unique fallback suffix.
+        if ! handoffRoot=$(mkdir -p -- "$recipePath/artifacts/container-handoffs" &&
+            mktemp -d -- "$recipePath/artifacts/container-handoffs/run.XXXXXXXX"); then
+            recordFailure "$entryLabel" "image reference directory" 1; continue
         fi
+        imageRefFile="$handoffRoot/image-ref.txt"
+        if ! "$containerBuilder" --engine "$engineToUse" --recipe-dir "$recipePath" \
+            --image-ref-file "$imageRefFile" "${buildArgumentOptions[@]}"; then
+            recordFailure "$entryLabel" "Podman image build" 1; continue
+        fi
+        imageRefLines=()
+        if [[ ! -f $imageRefFile || ! -r $imageRefFile ]] ||
+            ! mapfile -t imageRefLines < "$imageRefFile" ||
+            [[ ${#imageRefLines[@]} -ne 6 || ! ${imageRefLines[0]:-} =~ ^[a-z0-9][a-z0-9._-]*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "ERROR: Missing or invalid image reference: $imageRefFile" >&2
+            recordFailure "$entryLabel" "Podman image reference handoff" 1; continue
+        fi
+        podmanImage=${imageRefLines[0]}
+        echo "Built image reference: $podmanImage ($imageRefFile)"
         recipeStageResults+=("Podman image build: completed")
     else
         echo "SKIP: Podman image creation ($workflow workflow)."
     fi
 
     if [[ "$buildSingularity" == true ]]; then
-        if ! "$singularityBuilder" --engine "$engineToUse" --recipe-dir "$recipePath"             --singularity-module "$buildingSingularityModule"             "${buildArgumentOptions[@]}"; then
-            status=1; recordFailure "$recipeDirectory" "Singularity image build" "$status"; continue
+        # Pass either an exact record or recipe overrides, never both. The
+        # converter handles the same local-image lookup in either workflow.
+        conversionSourceOptions=("${buildArgumentOptions[@]}")
+        if [[ -n $imageRefFile ]]; then
+            conversionSourceOptions=(--image-ref-file "$imageRefFile")
+        fi
+        if ! "$singularityBuilder" --engine "$engineToUse" --recipe-dir "$recipePath" \
+            --singularity-module "$buildingSingularityModule" "${conversionSourceOptions[@]}"; then
+            recordFailure "$entryLabel" "Singularity image build" 1; continue
         fi
         recipeStageResults+=("Singularity SIF build: completed")
     else
@@ -798,15 +983,15 @@ for recipeDirectory in "${recipeDirectories[@]}"; do
     echo "Podman image validation and basic tests"
 
     if [[ "$testContainer" == true ]]; then
-        if ! resolvePodmanImageReference "$recipePath"; then
-            status=1; recordFailure "$recipeDirectory" "Podman image reference resolution" "$status"; continue
+        if [[ -z $podmanImage ]] && ! resolvePodmanImageReference "$recipePath"; then
+            status=1; recordFailure "$entryLabel" "Podman image reference resolution" "$status"; continue
         fi
         if ! "$imageValidation" --recipe-dir "$recipePath" --engine "$engineToUse" --image "$podmanImage"; then
-            status=1; recordFailure "$recipeDirectory" "Podman image validation" "$status"; continue
+            status=1; recordFailure "$entryLabel" "Podman image validation" "$status"; continue
         fi
         recipeStageResults+=("Podman image validation: passed")
         if ! "$basicTests" --recipe-dir "$recipePath" --engine "$engineToUse" --image "$podmanImage"; then
-            status=1; recordFailure "$recipeDirectory" "Podman basic tests" "$status"; continue
+            status=1; recordFailure "$entryLabel" "Podman basic tests" "$status"; continue
         fi
         recipeStageResults+=("Podman basic tests: passed")
     else
@@ -819,14 +1004,14 @@ for recipeDirectory in "${recipeDirectories[@]}"; do
 
     if [[ "$testSingularity" == true ]]; then
         if ! resolveSingularityImage "$recipePath"; then
-            status=1; recordFailure "$recipeDirectory" "Singularity image resolution" "$status"; continue
+            status=1; recordFailure "$entryLabel" "Singularity image resolution" "$status"; continue
         fi
         if ! "$imageValidation" --recipe-dir "$recipePath" --engine singularity             --image "$singularityImage" --singularity-module "$testingSingularityModule"; then
-            status=1; recordFailure "$recipeDirectory" "Singularity image validation" "$status"; continue
+            status=1; recordFailure "$entryLabel" "Singularity image validation" "$status"; continue
         fi
         recipeStageResults+=("Singularity image validation: passed")
         if ! "$basicTests" --recipe-dir "$recipePath" --engine singularity             --image "$singularityImage" --singularity-module "$testingSingularityModule"; then
-            status=1; recordFailure "$recipeDirectory" "Singularity basic tests" "$status"; continue
+            status=1; recordFailure "$entryLabel" "Singularity basic tests" "$status"; continue
         fi
         recipeStageResults+=("Singularity basic tests: passed")
     else
@@ -839,23 +1024,23 @@ for recipeDirectory in "${recipeDirectories[@]}"; do
 
     if [[ "$submitFunctionalTests" == true ]]; then
         if ! "$compileLauncher" --recipe-dir "$recipePath" --image "$singularityImage"             "${testingLauncherArgs[@]}"; then
-            status=1; recordFailure "$recipeDirectory" "compile-tool test submission" "$status"; continue
+            status=1; recordFailure "$entryLabel" "compile-tool test submission" "$status"; continue
         fi
         recipeStageResults+=("Compile-tool workflow: submitted")
         if ! "$tutorialLauncher" --recipe-dir "$recipePath" --image "$singularityImage"             "${testingLauncherArgs[@]}"; then
-            status=1; recordFailure "$recipeDirectory" "tutorial-test submission" "$status"; continue
+            status=1; recordFailure "$entryLabel" "tutorial-test submission" "$status"; continue
         fi
         recipeStageResults+=("Tutorial workflow: submitted")
     else
         echo "SKIP: Compile and tutorial test submissions ($workflow workflow)."
     fi
 
-    successfulRecipes+=("$recipeDirectory")
-    recipeResultDetails["$recipeDirectory"]=$(printf '%s\n' "${recipeStageResults[@]}")
+    successfulRecipes+=("$entryLabel")
+    recipeResultDetails["$entryLabel"]=$(printf '%s\n' "${recipeStageResults[@]}")
     if [[ "$submitFunctionalTests" == true ]]; then
-        echo "Completed synchronous stages and Setonix submissions: $recipeDirectory"
+        echo "Completed synchronous stages and Setonix submissions: $entryLabel"
     else
-        echo "Completed synchronous stages: $recipeDirectory"
+        echo "Completed synchronous stages: $entryLabel"
     fi
 done
 
@@ -869,7 +1054,7 @@ echo "================================================================"
 echo "OpenFOAM multi-image build and test summary"
 echo "================================================================"
 
-echo "Recipes completed without synchronous failures: ${#successfulRecipes[@]}"
+echo "Build entries completed without synchronous failures: ${#successfulRecipes[@]}"
 for recipe in "${successfulRecipes[@]}"; do
     echo "  COMPLETED: $recipe"
     while IFS= read -r stageResult; do
@@ -878,7 +1063,7 @@ for recipe in "${successfulRecipes[@]}"; do
 done
 
 echo
-echo "Recipes with synchronous failures: ${#failedRecipes[@]}"
+echo "Build entries with synchronous failures: ${#failedRecipes[@]}"
 for recipe in "${failedRecipes[@]}"; do
     echo "  FAILED: $recipe"
     echo "    - ${failedStages[$recipe]}"
@@ -889,7 +1074,7 @@ done
 # the complete per-recipe summary above.
 if (( ${#failedRecipes[@]} > 0 )); then
     echo
-    echo "RESULT: One or more recipes had a synchronous build, validation, test, or submission failure." >&2
+    echo "RESULT: One or more build entries had a synchronous build, validation, test, or submission failure." >&2
     exit 1
 fi
 

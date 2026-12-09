@@ -339,13 +339,14 @@ if ! rm -f "$latestLink"; then
 fi
 echo "This directory contains timestamped image-validation artifacts. The latest link identifies the most recent tracked validation invocation. If the link is absent, the most recent command failed before invocation tracking was established." > "${validationArtifactsDir}/README.txt"
 validationTimestamp=$(date '+%Y%m%dT%H%M%S%z')
-runArtifactsName="${validationTimestamp}_${ENGINE}"
-runArtifactsDir="${validationArtifactsDir}/${runArtifactsName}"
-if ! mkdir "$runArtifactsDir"; then
-   echo "ERROR: Cannot create validation artifact directory: $runArtifactsDir" >&2
+# Reserve a unique directory even when runs share a recipe, engine and second.
+if ! runArtifactsDir=$(mktemp -d -- "${validationArtifactsDir}/${validationTimestamp}_${ENGINE}.XXXXXXXX"); then
+   echo "ERROR: Cannot create a unique validation artifact directory under: $validationArtifactsDir" >&2
    exit 1
 fi
-ln -sfn "$runArtifactsName" "$latestLink"
+runArtifactsName=${runArtifactsDir##*/}
+# Replace the latest link itself, never a path inside another run directory.
+ln -sfnT "$runArtifactsName" "$latestLink"
 runLog="${runArtifactsDir}/run.log"
 statusFile="${runArtifactsDir}/status.txt"
 validationDetailsFile="${runArtifactsDir}/validation-details.txt"

@@ -185,6 +185,12 @@ done
    exit 1
 }
 
+# An image argument is data, not a container-engine or file-command option.
+if [[ "$imageRef" == -* ]]; then
+   echo "ERROR: --image must not begin with '-'; use ./ for a relative file path." >&2
+   exit 1
+fi
+
 # --- Locate the version-specific openfoamBuildAndValidation configuration
 # Exactly one of --recipe-dir and --config must identify the configuration.
 # When --config is used, it must retain the documented version-directory layout
@@ -226,13 +232,14 @@ fi
 echo "This directory contains timestamped basic-test artifacts. The latest link identifies the most recent tracked test invocation. If the link is absent, the most recent command failed before invocation tracking was established." > "${basicTestsArtifactsDir}/README.txt"
 
 testTimestamp=$(date '+%Y%m%dT%H%M%S%z')
-runArtifactsName="${testTimestamp}_${ENGINE}"
-runArtifactsDir="${basicTestsArtifactsDir}/${runArtifactsName}"
-if ! mkdir "$runArtifactsDir"; then
-   echo "ERROR: Cannot create test artifact directory: $runArtifactsDir" >&2
+# Reserve a unique directory even when runs share a recipe, engine and second.
+if ! runArtifactsDir=$(mktemp -d -- "${basicTestsArtifactsDir}/${testTimestamp}_${ENGINE}.XXXXXXXX"); then
+   echo "ERROR: Cannot create a unique test artifact directory under: $basicTestsArtifactsDir" >&2
    exit 1
 fi
-ln -sfn "$runArtifactsName" "$latestLink"
+runArtifactsName=${runArtifactsDir##*/}
+# Replace the latest link itself, never a path inside another run directory.
+ln -sfnT "$runArtifactsName" "$latestLink"
 
 runLog="${runArtifactsDir}/run.log"
 statusFile="${runArtifactsDir}/status.txt"
@@ -267,8 +274,8 @@ echo "Status file: $statusFile"
 echo
 
 # --- Load and validate the version-specific settings
-# DEFAULT_TOOL selects the test command. OPENFOAM_FORK and OPENFOAM_VERSION
-# define the expected external image name and internal OpenFOAM version.
+# DEFAULT_TOOL selects the test command. OPENFOAM_FORK is recorded in the
+# report, and OPENFOAM_VERSION defines the expected internal OpenFOAM version.
 [[ -r "$configFile" ]] || { echo "ERROR: openfoamBuildAndValidation configuration is not readable: $configFile" >&2; exit 1; }
 unset DEFAULT_TOOL OPENFOAM_FORK OPENFOAM_VERSION
 # shellcheck source=/dev/null
@@ -353,21 +360,13 @@ if [[ "$ENGINE" == "podman" ]]; then
 fi
 echo "PASS"
 
-# --- Step 3: Verify the requested image identity and existence
-# The configured fork and version define the required external image-name prefix.
+# --- Step 3: Check the supplied image and record its identifier
+# Use the exact reference or path from --image. Record the image ID or SIF
+# checksum for traceability. Step 4 checks the internal OpenFOAM version.
 ((++testNum))
 echo "$thisScript: -----------------------------------------"
-echo "Step $testNum - Verifying the image identity and existence"
+echo "Step $testNum - Checking the supplied image and recording its identifier"
 if [[ "$ENGINE" == "singularity" ]]; then
-   imageFileName=$(basename "$imageRef")
-   expectedImagePrefix="${OPENFOAM_FORK}--${OPENFOAM_VERSION}"
-   if [[ "$imageFileName" != "${expectedImagePrefix}"*.sif ]]; then
-      echo "ERROR: Singularity image filename does not match the configured OpenFOAM identity" >&2
-      echo "       Image filename:   $imageFileName" >&2
-      echo "       Required pattern: ${expectedImagePrefix}*.sif" >&2
-      exit 1
-   fi
-   echo "PASS: Singularity filename matches configured identity '${expectedImagePrefix}*.sif'"
    [[ -f "$imageRef" ]] || { echo "ERROR: SIF image not found: $imageRef" >&2; exit 1; }
    imageRef=$(realpath "$imageRef")
    imageIdentity=$(sha256sum "$imageRef" | awk '{print $1}')
@@ -376,14 +375,6 @@ if [[ "$ENGINE" == "singularity" ]]; then
    echo "Resolved image: $imageRef" >> "$testDetailsFile"
    echo "Image SHA256: $imageIdentity" >> "$testDetailsFile"
 else
-   expectedImagePrefix="${OPENFOAM_FORK}:${OPENFOAM_VERSION}"
-   if [[ "$imageRef" != "${expectedImagePrefix}"* ]]; then
-      echo "ERROR: Container image reference does not match the configured OpenFOAM identity" >&2
-      echo "       Image reference: $imageRef" >&2
-      echo "       Required prefix: $expectedImagePrefix" >&2
-      exit 1
-   fi
-   echo "PASS: Container image reference starts with '$expectedImagePrefix'"
    if [[ "$ENGINE" == "docker" ]]; then
       docker image inspect "$imageRef" >/dev/null 2>&1 || { echo "ERROR: Image not found in Docker image store: $imageRef" >&2; exit 1; }
       imageIdentity=$(docker image inspect "$imageRef" --format '{{.Id}}')
@@ -397,7 +388,6 @@ else
    echo "Resolved image: $imageRef" >> "$testDetailsFile"
    echo "Image ID: $imageIdentity" >> "$testDetailsFile"
 fi
-echo "Expected image prefix: $expectedImagePrefix" >> "$testDetailsFile"
 echo "PASS: Image found"
 
 # --- Step 4: Verify the OpenFOAM environment and configured version

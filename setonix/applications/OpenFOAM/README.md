@@ -10,7 +10,7 @@ Recipes for the OpenFOAM distribution developed by [ESI-OpenCFD](https://www.ope
 
 | Version | Tag in `quay.io/pawsey/openfoam` | Setonix module | Notes |
 |---|---|---|---|
-| v2606 | `v2606-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04` | `openfoam-container/v2606` | |
+| v2606 | `v2606DEV8bf73a9251b13124a8d9d068ff3869e6d59a3120-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04` | `openfoam-container/v2606` | |
 | v2412 | `v2412-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04` | `openfoam-container/v2412` | |
 | v2406 | `v2406-gcc9DPInt32Opt-mpich4.2.2-ubuntu24.04` | `openfoam-container/v2406` | |
 | v2212 | `v2212-gcc9DPInt32Opt-mpich4.2.2-ubuntu24.04` | `openfoam-container/v2212` | Requires GCC 9 |
@@ -56,6 +56,115 @@ Each maintained recipe version consists of three files that should be kept toget
 The Docker entrypoint script loads the OpenFOAM environment and then executes the requested container command with `exec "$@"`.
 
 The Singularity environment script is sourced during container startup. It loads the OpenFOAM environment but deliberately does not execute `"$@"`. This preserves host-supplied environment variables and avoids conflicts with Singularity startup behaviour. Prefer `singularity exec` or `singularity shell`; avoid `singularity run` for these images.
+
+## How the modern recipes work
+
+### Multi-stage Dockerfile structure
+
+The current recipes use a multi-stage build:
+
+1. `basic_stage`
+2. `install_dependencies`
+3. `download`
+4. `update_settings`
+5. `third_party_install`
+6. `pv_install`
+7. `of_install`
+8. `final_settings`
+
+Each stage begins with a `FROM ... AS ...` instruction. During recipe development, Docker's `--target <stage>` option can stop the build after a selected stage. A developer can also temporarily change a later stage's `FROM` source to test selected build logic while bypassing intermediate stages. Such temporary edits should not be committed as production recipe changes.
+
+### Global build arguments
+
+The recipes declare global `ARG` instructions before the first `FROM`. Global arguments can be used in `FROM` instructions. To use one inside a build stage, the stage recalls it with `ARG NAME`, which makes the supplied or default value available in that stage.
+
+Global arguments marked `# USER_BUILD_ARG` immediately above their `ARG` declaration are the supported overrides in Pawsey build scripts. Direct `docker build` accepts Dockerfile build arguments independently of that marker. Other global arguments are fixed recipe settings and should not normally be overridden with `--build-arg`.
+
+The current recipes derive from Pawsey's MPICH base image, for example:
+
+```text
+quay.io/pawsey/mpich-base:mpich4.2.2-ubuntu24.04
+```
+
+This MPICH-compatible base supports integration with the MPI runtime and high-performance interconnect configuration provided on Setonix.
+
+### Preliminary and authoritative compilation passes
+
+The ThirdParty, ParaView, and OpenFOAM build stages use preliminary compilation passes followed by an authoritative pass:
+
+- Preliminary-pass failures are recorded but do not immediately stop the image build. Partial build products are retained so that a later pass can complete work affected by parallel-build race conditions.
+- A successful preliminary pass creates a component-specific sentinel file, allowing later preliminary passes for that component to be skipped.
+- The final authoritative pass always runs. Because shell pipeline failures are propagated, a failure in the authoritative pass stops the image build.
+- Each authoritative pass produces the summary log used by the validation workflow.
+
+This strategy addresses intermittent dependency-ordering and parallel-compilation issues while ensuring that the final image is accepted only after a successful authoritative build.
+
+### Docker and Singularity startup integration
+
+During `final_settings`, the recipe installs the Docker entrypoint and Singularity environment scripts after replacing the bashrc template marker with the correct OpenFOAM bashrc path.
+
+The scripts deliberately have different final behaviour:
+
+- Docker loads the OpenFOAM environment and then executes the requested command.
+- Singularity loads the OpenFOAM environment without executing the container arguments, preserving host-provided variables such as `FOAM_IORANKS`.
+
+### Embedded provenance and build settings
+
+The recipe copies the Dockerfile and companion scripts into the image under the build-information directory, currently based on:
+
+```dockerfile
+ARG IMAGE_BUILD_INFO_DIR="/opt/build-info-and-recipes"
+```
+
+It also records the resolved global build arguments used for the image. This is important because supported `USER_BUILD_ARG` values can be changed from the command line and Docker does not otherwise retain the complete source recipe as a clearly accessible file inside the image.
+
+The final image also includes OCI and Pawsey-specific labels describing the OpenFOAM version, compiler, precision, label size, MPI base, operating-system base, and build-information location. Recipes with development-source support may include `DEV` and a pinned commit in the OCI version label. Recipes without that support use the release-style label. The local `docker build --tag` value is chosen separately by the user.
+
+## Building an existing recipe without modifying it
+
+To reproduce a maintained recipe's configured build, clone the repository and build directly from that version's directory. For example:
+
+```bash
+git clone https://github.com/PawseySC/pawsey-containers.git
+cd pawsey-containers/setonix/applications/OpenFOAM/openfoam/v2406
+set -o pipefail
+docker build --progress=plain --platform linux/amd64 \
+    --tag openfoam:v2406-local \
+    --file openfoam--v2406.dockerfile . 2>&1 | tee openfoam-v2406-build.log
+```
+
+This uses the recipe's current defaults without editing the Dockerfile. The local `--tag` names the resulting image; it does not select the OpenFOAM source. To override a supported setting for one build, add `--build-arg NAME=VALUE` before the final `.`. A direct Docker build does not automatically reproduce a previously published image: use the same recipe revision, build arguments, base image and dependencies to compare builds meaningfully.
+
+### Optional development source selection
+
+Some recipes support development-source builds; others build only their version-specific release. Check the recipe's global `ARG` declarations before using the options below. For example, the OpenCFD v2606 recipe supports `OF_DEVELOPMENT_BRANCH_TAG` and `OF_DEVELOPMENT_COMMIT`, while the Foundation 14 recipe does not.
+
+In a recipe that supports these arguments:
+
+- `OF_DEVELOPMENT_BRANCH_TAG=` and `OF_DEVELOPMENT_COMMIT=` select the official release.
+- `OF_DEVELOPMENT_BRANCH_TAG=DEV` selects the development branch. An empty `OF_DEVELOPMENT_COMMIT=` uses its current tip; a full 40-character SHA pins a specific commit.
+
+The recipe's defaults determine what a build without overrides selects. To choose a different source without editing a supporting recipe, pass both arguments explicitly. For example, from `openfoam/v2606`, select the official release:
+
+```bash
+docker build --progress=plain --platform linux/amd64 \
+    --build-arg OF_DEVELOPMENT_BRANCH_TAG= \
+    --build-arg OF_DEVELOPMENT_COMMIT= \
+    --tag openfoam:v2606-release-local \
+    --file openfoam--v2606.dockerfile .
+```
+
+To select the current development tip instead:
+
+```bash
+docker build --progress=plain --platform linux/amd64 \
+    --build-arg OF_DEVELOPMENT_BRANCH_TAG=DEV \
+    --build-arg OF_DEVELOPMENT_COMMIT= \
+    --tag openfoam:v2606-dev-local \
+    --file openfoam--v2606.dockerfile .
+```
+
+For a pinned development build, replace the empty commit value with the full SHA. The v2606 recipe records the selected source commit in `source-commit.txt`. Development sources can change and may fail to compile; pinning a commit does not freeze other build inputs. Both modes retain the versioned `OpenFOAM-v2606` installation directory.
 
 ## Building an OpenFOAM version not currently provided
 
@@ -166,19 +275,32 @@ pv_preliminary
 of_preliminary
 ```
 
-Apply the following pattern to the component whose authoritative compilation pass is failing. For example, for an OpenFOAM compilation failure:
+Apply the following pattern to the component whose authoritative compilation pass is failing. For example, for an OpenFOAM compilation failure, instead of the whole stage being defined by:
+
+```dockerfile
+FROM pv_install AS of_install
+# Beginning of stage
+# Recall of global ARGs
+# Existing preliminary OpenFOAM compilation passes
+# Existing authoritative OpenFOAM compilation pass
+# And rest of the stage
+```
+
+For temporary diagnosis, split that stage into a preliminary checkpoint and the authoritative stage:
 
 ```dockerfile
 FROM pv_install AS of_preliminary
-
+# Beginning of stage
+# Recall of global ARGs
 # Existing preliminary OpenFOAM compilation passes
 
 FROM of_preliminary AS of_install
-
+# New:Copy paste the recall of global ARGS needed for correctness
 # Existing authoritative OpenFOAM compilation pass
+# And rest of the stage
 ```
 
-The checkpoint must be after the preliminary passes. A checkpoint before them would not contain their compilation logs.
+The temporary `of_preliminary` stage acts as a checkpoint after the preliminary passes, so its image contains their logs. It does not contain the subsequent authoritative pass or its failure log.
 
 After an authoritative pass fails, identify the affected component from `openfoam-v1912-build.log`, then materialise the corresponding cached checkpoint as a normal tagged image. For an OpenFOAM compilation failure:
 
@@ -312,84 +434,19 @@ Push the image:
 docker push my-registry.example/openfoam:v1912-my-build
 ```
 
-If, instead of the shorter example tag, you prefer to follow Pawsey’s image-tag convention, tags used by Pawsey are generated from the principal build settings:
-
-```text
-${OF_VERSION}-gcc${GCC_VERSION}${WM_PRECISION_OPTION}Int${WM_LABEL_SIZE}${WM_COMPILE_OPTION}-mpich${BASE_IMAGE_MPICH_VERSION}-ubuntu${BASE_IMAGE_OS_VERSION}
-```
+For a Pawsey-style tag instead of the shorter example, follow `LABEL org.opencontainers.image.version` in the final Dockerfile stage. Recipes with development support may add `DEV` and a pinned SHA; other recipes do not.
 
 For example:
 
 ```text
-v2606-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04
+v2406-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04
+v2606DEV8bf73a9251b13124a8d9d068ff3869e6d59a3120-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04
+14-gcc13DPInt32Opt-mpich4.2.2-ubuntu24.04
 ```
 
 ### 8. Pull and use the image on Setonix
 
 The Pawsey documentation page [OpenFOAM: Advanced use of containerised modules and external containers](https://pawsey.atlassian.net/wiki/spaces/US/pages/51925448/OpenFOAM+Advanced+use+of+containerised+modules+and+external+containers) explains how to use an OpenFOAM version that Pawsey does not provide as a module.
-
-## How the modern recipes work
-
-### Multi-stage Dockerfile structure
-
-The current recipes use a multi-stage build. For example, the maintained v2606 recipe contains these stages:
-
-1. `basic_stage`
-2. `install_dependencies`
-3. `download`
-4. `update_settings`
-5. `third_party_install`
-6. `pv_install`
-7. `of_install`
-8. `final_settings`
-
-Each stage begins with a `FROM ... AS ...` instruction. During recipe development, Docker's `--target <stage>` option can stop the build after a selected stage. A developer can also temporarily change a later stage's `FROM` source to test selected build logic while bypassing intermediate stages. Such temporary edits should not be committed as production recipe changes.
-
-### Global build arguments
-
-The recipes declare global `ARG` instructions before the first `FROM`. Global arguments can be used in `FROM` instructions. To use one inside a build stage, the stage recalls it with `ARG NAME`, which makes the supplied or default value available in that stage.
-
-Only global arguments marked `USER_BUILD_ARG` are supported command-line overrides. Other global arguments are fixed recipe settings and should not normally be overridden with `--build-arg`.
-
-The current recipes derive from Pawsey's MPICH base image, for example:
-
-```text
-quay.io/pawsey/mpich-base:mpich4.2.2-ubuntu24.04
-```
-
-This MPICH-compatible base supports integration with the MPI runtime and high-performance interconnect configuration provided on Setonix.
-
-### Preliminary and authoritative compilation passes
-
-The ThirdParty, ParaView, and OpenFOAM build stages use preliminary compilation passes followed by an authoritative pass:
-
-- Preliminary-pass failures are recorded but do not immediately stop the image build. Partial build products are retained so that a later pass can complete work affected by parallel-build race conditions.
-- A successful preliminary pass creates a component-specific sentinel file, allowing later preliminary passes for that component to be skipped.
-- The final authoritative pass always runs. Because shell pipeline failures are propagated, a failure in the authoritative pass stops the image build.
-- Each authoritative pass produces the summary log used by the validation workflow.
-
-This strategy addresses intermittent dependency-ordering and parallel-compilation issues while ensuring that the final image is accepted only after a successful authoritative build.
-
-### Docker and Singularity startup integration
-
-During `final_settings`, the recipe installs the Docker entrypoint and Singularity environment scripts after replacing the bashrc template marker with the correct OpenFOAM bashrc path.
-
-The scripts deliberately have different final behaviour:
-
-- Docker loads the OpenFOAM environment and then executes the requested command.
-- Singularity loads the OpenFOAM environment without executing the container arguments, preserving host-provided variables such as `FOAM_IORANKS`.
-
-### Embedded provenance and build settings
-
-The recipe copies the Dockerfile and companion scripts into the image under the build-information directory, currently based on:
-
-```dockerfile
-ARG IMAGE_BUILD_INFO_DIR="/opt/build-info-and-recipes"
-```
-
-It also records the resolved global build arguments used for the image. This is important because supported `USER_BUILD_ARG` values can be changed from the command line and Docker does not otherwise retain the complete source recipe as a clearly accessible file inside the image.
-
-The final image also includes OCI and Pawsey-specific labels describing the OpenFOAM version, compiler, precision, label size, MPI base, operating-system base, and build-information location.
 
 ## Further documentation
 
