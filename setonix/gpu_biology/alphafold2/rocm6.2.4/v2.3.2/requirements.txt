@@ -1,21 +1,25 @@
 absl-py==1.0.0
 biopython==1.81
 chex==0.1.90
-Cython
+CythonCython==3.3.2
 dm-haiku==0.0.13
-dm-tree
+dm-tree==0.1.10
 flax==0.9.0
-immutabledict
+immutabledict==4.3.1
 ml-collections
 ml-dtypes==0.4.0
-mock
-msgpack
+mock==5.2.0
+msgpack==1.2.4
 numpy==1.26.4
 OpenMM-HIP-6==8.2.0
 optax==0.2.4
 orbax-checkpoint==0.11.5
-pandas
-tabulate 
+pandas==3.0.6
+tabulate==0.10.0
 tensorflow-cpu==2.18.1
 scipy==1.11.4
 setuptools<81
+jax @ https://github.com/ROCm/jax/archive/refs/tags/rocm-jax-v0.4.34.tar.gz
+jax-rocm60-pjrt @ https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jax_rocm60_pjrt-0.4.34-py3-none-manylinux_2_28_x86_64.whl
+jax-rocm60-plugin @ https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jax_rocm60_plugin-0.4.34-cp311-cp311-manylinux_2_28_x86_64.whl
+jaxlib @ https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jaxlib-0.4.34-cp311-cp311-manylinux_2_28_x86_64.whl
