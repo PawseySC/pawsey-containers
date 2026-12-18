@@ -54,8 +54,6 @@ ENV UV_NO_CACHE=1 \
     UV_LINK_MODE=copy
 # Build the ROCm JAX archive as 0.4.34, not a .dev version rejected by Orbax.
 RUN uv pip install --python /opt/miniforge3/bin/python -r /app/alphafold/requirements.txt && \
-    uv pip uninstall --python /opt/miniforge3/bin/python jax jaxlib  && \
-    JAX_RELEASE=1 uv pip install --python /opt/miniforge3/bin/python "https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jaxlib-0.4.34-cp311-cp311-manylinux_2_28_x86_64.whl" "https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jax_rocm60_pjrt-0.4.34-py3-none-manylinux_2_28_x86_64.whl" "https://github.com/ROCm/jax/releases/download/rocm-jax-v0.4.34/jax_rocm60_plugin-0.4.34-cp311-cp311-manylinux_2_28_x86_64.whl" "https://github.com/ROCm/jax/archive/refs/tags/rocm-jax-v0.4.34.tar.gz" \
     && uv pip check --python /opt/miniforge3/bin/python
 
 RUN set -eux ; \
