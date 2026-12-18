@@ -6,7 +6,7 @@ dm-haiku==0.0.13
 dm-tree==0.1.10
 flax==0.9.0
 immutabledict==4.3.1
-ml-collections
+ml_collections==1.1.0
 ml-dtypes==0.4.0
 mock==5.2.0
 msgpack==1.2.4
